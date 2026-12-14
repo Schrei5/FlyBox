@@ -1,0 +1,15 @@
+.build/
+.draft/
+*.app/
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.local.json
+*.sqlite*
+*.log
+*.p12
+*.pem
+*.key
+*.mobileprovision

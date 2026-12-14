@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" role="img" aria-labelledby="title">
+  <title id="title">FlyBox</title>
+  <defs>
+    <path id="wing" d="M28 68C21 70 13 80 6 91C5 83 9 75 15 70L8 72C9 65 14 61 20 59L14 60C16 54 22 50 27 48Z"/>
+  </defs>
+  <g transform="translate(0 112) scale(1 -1)" color="#4778ef">
+    <use href="#wing" fill="currentColor"/>
+    <use href="#wing" transform="translate(112 0) scale(-1 1)" fill="currentColor"/>
+    <path d="M34 61L56 74L78 61V36L56 23L34 36Z M34 61L56 48L78 61 M56 48V23"
+          fill="none" stroke="currentColor" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
