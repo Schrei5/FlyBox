@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { nativeHandler } from './connector.mjs'
+import { nativeHandler, matchesStop } from './connector.mjs'
 
 test('native workspace binding, recovery without sending, turn receipt and dedup',async () => {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'flybox-native-')))
@@ -62,4 +62,32 @@ test('native workspace binding, recovery without sending, turn receipt and dedup
     assert.deepEqual(await api.handle({...turn,key:'unowned',sessionId:'saved-session'},signal),{status:'failed'})
     assert.equal(prompts,1)
   } finally {rmSync(dir,{recursive:true,force:true})}
+})
+
+test("stop is correlated to live admitted request and native idle receipt",async()=>{
+  const job={id:"12345678-1234-1234-1234-123456789abc",operation:"turn",sessionId:"session-test",key:"stop-test",text:"fixture"}
+  const cmd={version:1,id:job.id,key:job.key,sessionId:job.sessionId,expiresAt:20}
+  assert.equal(matchesStop(cmd,job,10),true)
+  assert.equal(matchesStop({...cmd,key:"other"},job,10),false)
+  assert.equal(matchesStop({...cmd,sessionId:"other"},job,10),false)
+  assert.equal(matchesStop(cmd,job,21),false)
+  let submitted=false,cancelled=0,running=false,request=false
+  const ctx={workspaceRegistry:{},sessionPersistence:{},sessionController:{
+    state:async()=>({cursor:1,running,queue:[]}),
+    prompt:async()=>{submitted=true;running=true;request=true;return {accepted:true}},
+    wait:async()=>({reason:running?"timeout":"idle",state:{running},output:{records:[]}}),
+    cancel:async({sessionId})=>{assert.equal(sessionId,job.sessionId);cancelled++;running=false;return {accepted:true}}
+  }}
+  const api=nativeHandler(ctx,{sessionReceipt:sid=>sid===job.sessionId?{}:undefined,claimTurn:()=>true})
+  const signal=new AbortController().signal
+  assert.equal((await api.handle(job,signal,()=>true)).stopState,"not_sent")
+  assert.equal(submitted,false)
+  const receipt=await api.handle(job,signal,()=>request)
+  assert.equal(receipt.stopState,"confirmed")
+  assert.equal(cancelled,1)
+  assert.equal(receipt.sessionId,job.sessionId)
+  submitted=false;running=false;request=false
+  ctx.sessionController.state=async()=>({cursor:1,running,queue:running?[{rpcId:"foreign"}]:[]})
+  assert.equal((await api.handle(job,signal,()=>request)).stopState,"unconfirmed")
+  assert.equal(cancelled,1,"never cancel a competing queue")
 })

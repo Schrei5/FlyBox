@@ -8,6 +8,8 @@ struct WorkflowSnapshot: Codable {
     let prompt: String
     let grants: [String:UUID]
     var unavailable: [String]? = nil
+    // A newly authorized follow-up in the same native session (not a replay).
+    var continuationKey: String? = nil
 }
 private struct WorkflowStep: Codable {
     let signature: String

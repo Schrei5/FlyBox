@@ -80,9 +80,14 @@ struct FlyTask: Codable, Identifiable {
         if let timeline, !timeline.isEmpty { return timeline }
         return [GroupEvent(id: id, kind: .legacy, text: state.rawValue + " · " + note, progress: progress, time: updated)]
     }
+    var historicalOwnerID: String? {
+        if let ownerID {return ownerID}
+        if let name=leadName, ["lead","DSH","DSH 桌面","DSH（本机 Web Host）",Agent.dshName].contains(name) {return Agent.dshID}
+        return nil
+    }
     enum State: String, Codable {
         case planning = "主脑规划", working = "执行中", review = "主脑复核", done = "已完成"
-        case blocked = "待处理", failed = "失败", interrupted = "待核验"
+        case blocked = "待处理", failed = "失败", interrupted = "待核验", stopped = "已停止"
         var active: Bool { self == .planning || self == .working || self == .review }
     }
 }
@@ -133,9 +138,9 @@ extension GroupTransport {
 }
 
 enum GroupFailure: LocalizedError {
-    case invalid(String), blocked(String), stopped(String), notSent(String), uncertain(String)
+    case invalid(String), blocked(String), stopped(String), notSent(String), uncertain(String), nativeStop(String)
     var errorDescription: String? {
-        switch self { case .invalid(let s), .blocked(let s), .stopped(let s), .notSent(let s), .uncertain(let s): return s }
+        switch self { case .invalid(let s), .blocked(let s), .stopped(let s), .notSent(let s), .uncertain(let s), .nativeStop(let s): return s }
     }
 }
 struct GroupAddress {

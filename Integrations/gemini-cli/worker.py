@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import flybox_bridge as bridge
-from acp import ACP, ACPError, cli_environment
+from acp import ACP, ACPError, ACPStop, cli_environment
 
 WORKER_NAME = "Gemini CLI"
 ADAPTER = "Gemini CLI ACP (official local runtime)"
@@ -131,7 +131,7 @@ class Provider:
         self.drop()
         self.db.close()
 
-    def handle(self, job):
+    def handle(self, job,stop_requested=lambda:False):
         operation = job.get("operation")
         key = job.get("key")
         if not isinstance(key,str) or not SAFE_KEY.fullmatch(key) or not self.permitted():
@@ -192,7 +192,9 @@ class Provider:
                     self.db.execute("UPDATE starts SET sid=? WHERE key=?", (sid,digest))
                 client.loaded.add(sid)
                 return {"status":"ok","sessionId":sid,**({"model":requested_model} if requested_model else {})}
-            return {"status":"ok","output":client.prompt(sid,text,deadline,self.permitted)}
+            return {"status":"ok","output":client.prompt(sid,text,deadline,self.permitted,stop_requested)}
+        except ACPStop as e:
+            return {"status":"stopped","sessionId":sid,"stopState":e.state}
         except ACPError as e:
             self.drop()
             # Deletion is safe only when the native Gemini CLI explicitly refused
@@ -267,10 +269,11 @@ def serve(root=bridge.ROOT, state=STATE, factory=None):
         bridge._write(identity,{"workerId":wid,"paired":True})
         private_dir(lane)
         inbox,outbox=private_dir(lane/"in"),private_dir(lane/"out")
+        control=private_dir(lane/"cancel")
         def pulse():
             while granted():
                 try:
-                    bridge._write(heartbeat,{"id":wid,"version":1,"runtime":"cli","modelChoices":provider.model_choices})
+                    bridge._write(heartbeat,{"id":wid,"version":1,"runtime":"cli","stopCommands":True,"modelChoices":provider.model_choices})
                 except OSError:
                     cancelled.set()
                     break
@@ -300,7 +303,7 @@ def serve(root=bridge.ROOT, state=STATE, factory=None):
                     incoming.unlink()
                 except FileNotFoundError:
                     continue
-                result=provider.handle(job)
+                result=provider.handle(job,lambda:granted() and bridge.matches_stop(local_json(control/incoming.name),job))
                 if granted() and time.time()<expires:
                     bridge._write(outbox/incoming.name,{**result,"id":msgid,"version":1,"key":job.get("key")})
             cancelled.wait(.25)

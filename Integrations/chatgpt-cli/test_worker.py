@@ -74,6 +74,21 @@ class WorkerTests(unittest.TestCase):
         finally:
             p.close()
 
+    def test_native_stop_exact_turn(self):
+        p=Provider(Path(self._tmp.name),factory,lambda:True)
+        try:
+            s=p.handle(job("ensure_session","create-stop"))["sessionId"]
+            stopped=p.handle(job("turn","stop-before",sessionId=s,text="hold-for-stop"),lambda:True)
+            self.assertEqual(stopped["stopState"],"not_sent")
+            deadline=time.monotonic()+.8
+            value=p.handle(job("turn","stop-during",sessionId=s,text="hold-for-stop"),lambda:time.monotonic()>=deadline)
+            self.assertEqual(value,{"status":"stopped","sessionId":s,"stopState":"confirmed"})
+            names=self.methods.read_text().splitlines()
+            self.assertEqual(names.count("turn/start"),1)
+            self.assertEqual(names.count("turn/interrupt"),1)
+        finally:
+            p.close()
+
     def test_native_approval_is_declined_not_approved(self):
         os.environ["MOCK_APPROVAL"] = "1"
         try:

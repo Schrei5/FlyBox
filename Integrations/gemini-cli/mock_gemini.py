@@ -10,6 +10,7 @@ def models():
 def emit(value):
     print(json.dumps({"jsonrpc":"2.0",**value}),flush=True)
 
+held={}
 for line in sys.stdin:
     request=json.loads(line)
     mid=request.get("id")
@@ -31,8 +32,15 @@ for line in sys.stdin:
     elif method=="session/load":
         assert p["sessionId"]=="fixture-session"
         emit({"id":mid,"result":{"models":models()}})
+    elif method=="session/cancel":
+        sid=p["sessionId"]
+        assert sid in held
+        emit({"id":held.pop(sid),"result":{"stopReason":"cancelled"}})
     elif method=="session/prompt":
         sid=p["sessionId"]
+        if p["prompt"][0]["text"]=="hold-for-stop":
+            held[sid]=mid
+            continue
         if p["prompt"][0]["text"]=="permission-test":
             emit({"id":"r1","method":"session/request_permission","params":{"sessionId":sid,"options":[{"optionId":"allow","kind":"allow_once"}]}})
             choice=json.loads(sys.stdin.readline())

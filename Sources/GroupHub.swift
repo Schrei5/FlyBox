@@ -5,11 +5,13 @@ import SwiftUI
     @Published private(set) var groups:[FlyGroup] = []
     @Published private(set) var roster:[GroupAgent] = []
     @Published private(set) var ready:Set<String> = []
+    @Published private(set) var stopReady:Set<String> = []
     @Published private(set) var availableModels: [String:[PlatformModelChoice]] = [:]
     @Published var selected: UUID?
     @Published var error: String?
     @Published private(set) var pending:[BridgeRequest] = []
     @Published private(set) var grants:[BridgeGrant] = []
+    @Published private(set) var stopping:Set<UUID> = []
     private let bridge:FlyBoxBridge
     private var nativeApps:[GroupAgent] = []
     private var transports:[String:any GroupTransport] = [:]
@@ -49,6 +51,8 @@ import SwiftUI
         if pending != requests {pending=requests}
         if grants != approved {grants=approved}
         if ready != online {ready=online}
+        let stoppable=Set(approved.filter(bridge.supportsStop).map(\.agentId))
+        if stopReady != stoppable {stopReady=stoppable}
         let modelLists = Dictionary(approved.map { ($0.agentId, bridge.modelChoices(for:$0)) }, uniquingKeysWith:{ a,_ in a })
         if availableModels != modelLists { availableModels = modelLists }
         transports=Dictionary(approved.map{ ($0.agentId,LocalGroupTransport(bridge,$0) as any GroupTransport) },uniquingKeysWith:{a,_ in a})
@@ -250,6 +254,85 @@ import SwiftUI
         existing.record(.interrupted,existing.note)
         put(existing,group:group.id)
     }
+    private struct DesktopReceipt: Decodable {
+        let status:String
+        let sessionId:String
+        let projectId:String?
+        let projectPath:String?
+        let model:String?
+    }
+    // Legacy DSH sessions are eligible only if the existing authorized connector
+    // has an exact receipt for the original native session. No arbitrary session adoption.
+    func canContinueNative(_ task:FlyTask,in group:FlyGroup) -> Bool {
+        guard !task.state.active,task.state != .done,task.members.isEmpty,
+              !WorkflowJournal(bridge,taskID:task.id).hasCheckpoint,
+              task.historicalOwnerID==Agent.dshID,
+              let id=task.leadSession,id.range(of:"^[A-Za-z0-9_.-]{1,160}$",options:.regularExpression) != nil,
+              id != ".",id != "..",
+              let owner=authorizedMembers(of:group).first(where:{$0.id==Agent.dshID}),
+              ready.contains(owner.id),
+              (group.projectPath==nil || acceptsBoundProject(owner.id)),
+              bridge.root==FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(FlyBoxBridge.directoryPath).standardizedFileURL
+        else {return false}
+        let receiptURL=FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".flybox-bridge/desktop/receipts",isDirectory:true).appendingPathComponent(id+".json")
+        guard let receipt=bridge.read(DesktopReceipt.self,receiptURL,max:4000),
+              receipt.status=="ok",receipt.sessionId==id,
+              receipt.projectPath==group.projectPath else {return false}
+        // Group model settings affect new sessions. This explicitly authorized
+        // follow-up uses the original session's model; never change it implicitly.
+        return true
+    }
+    static let continuationPrompt = """
+    [FlyBox 继续原生任务] 用户明确要求继续这个原生会话中的原任务。先检查已有进度和成果，仅处理仍未完成的事项；不要重复已完成、已发送或结果未确认的外部操作，不要创建新会话或转派。不确定是否已执行、存在待批准事项、无法验证原任务上下文时，停下等待用户。只回 JSON {"progress":0,"status":"done 或 blocked","note":"80字以内的验收结果或待处理原因"}。只有已核对原任务全部完成才返回 done。
+    """
+    func continueNative(_ task:FlyTask,in group:FlyGroup) throws {
+        guard let current=groups.first(where:{$0.id==group.id}),
+              let stored=current.tasks.first(where:{$0.id==task.id}),
+              !isGroupActive(current),
+              !groups.contains(where:{$0.projectPath != nil && $0.projectPath==current.projectPath && jobs[$0.id] != nil})
+        else {throw GroupFailure.blocked("当前小组或同项目仍有任务正在运行。")}
+        refreshConnections()
+        guard canContinueNative(stored,in:current),let session=stored.leadSession,
+              let owner=authorizedMembers(of:current).first(where:{$0.id==Agent.dshID}),
+              let grant=grants.first(where:{$0.agentId==owner.id}) else {
+            throw GroupFailure.blocked("无法核验原生会话或平台未在线；请先打开原生会话处理，不会重复发送原任务。")
+        }
+        var resumed=stored;resumed.ownerID=owner.id;resumed.leadName=owner.name
+        resumed.state = .working;resumed.note="请求原生会话继续未完成事项，不重发原任务。"
+        resumed.record(.executing,resumed.note)
+        let scope=FlyGroup(id:current.id,name:current.name,members:[owner],projectPath:current.projectPath,defaultContactID:owner.id)
+        let snapshot=WorkflowSnapshot(group:scope,seed:resumed,prompt:Self.continuationPrompt,
+            grants:[owner.id:grant.id],continuationKey:"flybox-"+UUID().uuidString.lowercased()+"-continue")
+        // Snapshot must be durable before any operation on the existing session.
+        precondition(resumed.leadSession==session)
+        let journal=WorkflowJournal(bridge,taskID:stored.id)
+        try journal.create(snapshot)
+        put(resumed,group:current.id)
+        launch(snapshot,journal:journal,prior:resumed)
+    }
+    static func continueExisting(_ snapshot:WorkflowSnapshot,provider:any GroupTransport) async throws -> LeadReport {
+        guard let session=snapshot.seed.leadSession,let key=snapshot.continuationKey else {
+            throw GroupFailure.invalid("未找到继续任务的原生会话。")
+        }
+        let report=try GroupRules.parse(LeadReport.self,try await provider.turn(session,snapshot.prompt,key:key))
+        guard ["done","blocked"].contains(report.status),(0...100).contains(report.progress) else {
+            throw GroupFailure.blocked("原生会话未确认续办结果。")
+        }
+        return report
+    }
+    // An explicit new attempt is never silently treated as a continuation.
+    @discardableResult func retry(_ task:FlyTask,in group:FlyGroup) throws -> UUID {
+        guard let stored=groups.first(where:{$0.id==group.id})?.tasks.first(where:{$0.id==task.id}),
+              !stored.state.active,let text=stored.userMessage,!text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            throw GroupFailure.invalid("该任务无法重新发起。")
+        }
+        try submit(group:group,input:text)
+        guard let id=groups.first(where:{$0.id==group.id})?.tasks.first?.id,id != stored.id else {
+            throw GroupFailure.uncertain("新任务未确认创建。")
+        }
+        return id
+    }
     private func launch(_ snapshot:WorkflowSnapshot,journal:WorkflowJournal,prior:FlyTask?) {
         let seed=snapshot.seed,group=snapshot.group
         let active = transports.filter { id,_ in group.members.contains { $0.id == id } }
@@ -257,9 +340,22 @@ import SwiftUI
         let wrapped:[String:any GroupTransport] = Dictionary(uniqueKeysWithValues:active.map { ($0.key,CheckpointTransport(journal,$0.key,$0.value) as any GroupTransport) })
         jobs[group.id]=Task { @MainActor [weak self] in
             guard let self else {return}
-            defer {self.jobs[group.id]=nil}
+            defer {self.jobs[group.id]=nil;self.stopping.remove(seed.id)}
             do {
                 try Task.checkCancellation()
+                if snapshot.continuationKey != nil {
+                    guard let id=group.defaultContactID,let provider=wrapped[id] else {throw GroupFailure.notSent("原生负责人未在线。")}
+                    let report=try await Self.continueExisting(snapshot,provider:provider)
+                    try Task.checkCancellation()
+                    var task=prior ?? seed
+                    task.state=report.status=="done" ? .done : .blocked
+                    task.progress=task.state == .done ? 100:min(99,max(task.progress,report.progress))
+                    task.note=String(report.note.prefix(100))
+                    task.record(task.state == .done ? .completed : .blocked,task.note,progress:task.progress)
+                    self.put(task,group:group.id)
+                    journal.discard()
+                    return
+                }
                 try await GroupEngine().run(group:group,task:seed,prompt:snapshot.prompt,transports:wrapped,unavailable:snapshot.unavailable ?? []) { item in
                     try Task.checkCancellation()
                     var item=item
@@ -277,11 +373,15 @@ import SwiftUI
                 journal.discard()
             } catch {
                 var task=self.groups.first(where:{$0.id==group.id})?.tasks.first(where:{$0.id==seed.id}) ?? seed
-                if Task.isCancelled {task.state = .interrupted;task.note="已停止跟踪；没有取消或重发原生任务。"}
+                if Task.isCancelled {
+                    task.state = .stopped
+                    if let failure=error as? GroupFailure,case .nativeStop(let note)=failure {task.note=note}
+                    else {task.note="已停止 FlyBox 后续调度；当前无已确认的原生停止回执。"}
+                }
                 else if let failure=error as? GroupFailure, case .uncertain = failure {task.state = .interrupted;task.note=error.localizedDescription}
                 else if let safe=error as? GroupFailure {task.state = .blocked;task.note=safe.localizedDescription}
                 else {task.state = .failed;task.note="该轮未完成；请检查已保留的原生会话。"}
-                task.record(task.state == .interrupted ? .interrupted : task.state == .blocked ? .systemBlocked : .failed,
+                task.record(task.state == .interrupted || task.state == .stopped ? .interrupted : task.state == .blocked ? .systemBlocked : .failed,
                             task.note, progress: task.progress)
                 if let failure=error as? GroupFailure, case .blocked = failure, journal.safeToResume {
                     journal.discard() // A verified-but-invalid plan/receipt cannot be repaired by replay.
@@ -313,6 +413,30 @@ import SwiftUI
         return restored
     }
 
+    func canStop(_ task:FlyTask,in group:FlyGroup) -> Bool {
+        !stopping.contains(task.id) && jobs[group.id] != nil && groups.first(where:{$0.id==group.id})?.tasks.contains(where:{$0.id==task.id && $0.state.active}) == true
+    }
+    func canEnd(_ task:FlyTask,in group:FlyGroup) -> Bool {
+        guard let current=groups.first(where:{$0.id==group.id})?.tasks.first(where:{$0.id==task.id}),
+              current.state != .done,current.state != .stopped else {return false}
+        return !current.state.active || canStop(current,in:group)
+    }
+    func stop(_ task:FlyTask,in group:FlyGroup) {
+        guard canEnd(task,in:group),
+              var current=groups.first(where:{$0.id==group.id})?.tasks.first(where:{$0.id==task.id}) else {return}
+        if current.state.active {
+            stopping.insert(current.id)
+            current.note="正在请求原生 Agent 停止，等待回执…"
+            current.record(.progress,current.note,progress:current.progress)
+            put(current,group:group.id)
+            jobs[group.id]?.cancel()
+            return
+        }
+        current.state = .stopped
+        current.note="已停止 FlyBox 任务；原生会话与历史保留，未确认原生任务取消。"
+        current.record(.interrupted,current.note,progress:current.progress)
+        put(current,group:group.id)
+    }
     func stop(_ id:UUID) {jobs[id]?.cancel()}
     private func put(_ task:FlyTask,group id:UUID) {
         guard let i=groups.firstIndex(where:{$0.id==id}) else {return}
@@ -383,14 +507,17 @@ struct GroupSidebar: View {
     @Published var sheet: GroupSheet?
     // Keep unsent drafts across panel changes in memory only.
     var drafts: [UUID: GroupDraft] = [:]
+    @Published var taskNavigation: [UUID: GroupTaskNavigation] = [:]
 }
 
 enum FlyBoxPanePalette {
-    static let surface = Color(red: 0.973, green: 0.980, blue: 0.994)
-    static let border = Color(red: 0.83, green: 0.87, blue: 0.92)
-    static let incoming = Color(red: 0.91, green: 0.94, blue: 0.97)
-    static let outgoing = Color(red: 0.85, green: 0.92, blue: 1.0)
-    static let accent = Color(red: 0.13, green: 0.34, blue: 0.68)
+    static let surface = Color(red:0.96,green:0.96,blue:0.97)
+    static let chat = Color.white
+    static let sidebar = Color(red:0.975,green:0.975,blue:0.978)
+    static let border = Color(red:0.87,green:0.87,blue:0.89)
+    static let incoming = Color(red:0.955,green:0.955,blue:0.96)
+    static let outgoing = Color(red:0.90,green:0.94,blue:0.99)
+    static let accent = Color(red:0.16,green:0.34,blue:0.66)
 }
 
 struct GroupDetailView: View {
@@ -399,55 +526,26 @@ struct GroupDetailView: View {
     private var sheet: GroupSheet? { get {presentation.sheet} nonmutating set {presentation.sheet = newValue} }
     var onClose: () -> Void
     var onConnect: () -> Void
-    @State private var stopGroup: UUID?
-    private var showStop: Binding<Bool> {
-        Binding(get: { stopGroup != nil }, set: { if !$0 { stopGroup = nil } })
-    }
     private func copy(_ id:String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(id,forType:.string)
     }
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("小组").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "sidebar.left").frame(width: 24, height: 22)
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
-                    .help("收起右侧小组").accessibilityLabel("收起右侧小组")
-            }.padding(.horizontal, 16).padding(.top, 10)
+        VStack(spacing:0) {
             if let g=store.current {
-                let authorized = store.authorizedMembers(of:g)
-                VStack(alignment:.leading,spacing:0) {
-                    VStack(alignment:.leading,spacing:8) {
-                        HStack {
-                            Text(g.name).font(.title2.bold()).lineLimit(1)
-                            Spacer()
-                            Button { sheet = .editGroup(g.id) } label: {
-                                Label("编辑小组", systemImage: "pencil").font(.caption)
-                            }.disabled(store.isGroupActive(g))
-                                .help(store.isGroupActive(g) ? "任务跟进结束后可编辑小组" : "修改小组名称、默认对接人、成员和项目")
-                        }
-                        if let path = g.projectPath {
-                            Label(URL(fileURLWithPath:path).lastPathComponent, systemImage: "folder").font(.subheadline).lineLimit(1).help(path)
-                        }
-                        if let contact = authorized.first(where: { $0.id == g.defaultContactID }) {
-                            Label("默认对接人：\(contact.name)", systemImage:"person.crop.circle")
-                                .font(.caption.weight(.medium)).lineLimit(1)
-                        }
-                        let members = authorized.map { $0.name + "（" + store.connectionLabel($0) + "）" }.joined(separator: "、")
-                        Text(members.isEmpty ? "成员：暂无已授权成员" : "成员：" + members)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).help(members)
-                    }.padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 12)
-                    Divider()
-                    GroupConversation(store:store,group: g, connected: authorized.contains { store.eligibleToRun($0, in: g) },
-                        connect: onConnect, stop: { stopGroup = g.id }, copy: copy)
-                        .id(g.id)
-                    Divider()
-                    GroupComposer(store: store, group: g).id(g.id)
-                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                let authorized=store.authorizedMembers(of:g)
+                GroupTaskWorkspace(store:store,group:g,
+                    connected:authorized.contains{store.eligibleToRun($0,in:g)},
+                    connect:onConnect,copy:copy,onClose:onClose,onEdit:{sheet = .editGroup(g.id)})
+                    .id(g.id)
             } else {
+                HStack {
+                    Text("小组").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button(action:onClose){Image(systemName:"sidebar.left").frame(width:24,height:22)}
+                        .buttonStyle(.plain).help("收起小组").accessibilityLabel("收起右侧小组")
+                }.padding(12)
+                Divider()
                 VStack(spacing:9) {
                     Image(systemName:"bubble.left.and.bubble.right").font(.title)
                     Text("从一个小组开始").font(.headline)
@@ -456,25 +554,19 @@ struct GroupDetailView: View {
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlyBoxPanePalette.surface)
-        .environment(\.colorScheme, .light)
+        .frame(maxWidth:.infinity,maxHeight:.infinity)
+        .background(FlyBoxPanePalette.chat)
+        .environment(\.colorScheme,.light)
         .tint(FlyBoxPanePalette.accent)
-        .onAppear { store.refreshConnections() }
-        .onReceive(Timer.publish(every:2,on:.main,in:.common).autoconnect()){ _ in store.refreshConnections() }
-        .sheet(item: $presentation.sheet) { kind in
+        .onAppear{store.refreshConnections()}
+        .onReceive(Timer.publish(every:2,on:.main,in:.common).autoconnect()){_ in store.refreshConnections()}
+        .sheet(item:$presentation.sheet){kind in
             switch kind {
-            case .newGroup: GroupInfoSheet(store: store)
+            case .newGroup: GroupInfoSheet(store:store)
             case .editGroup(let id):
-                if let group = store.groups.first(where: { $0.id == id }) {
-                    GroupInfoSheet(store: store, existing: group)
-                }
+                if let group=store.groups.first(where:{$0.id==id}) {GroupInfoSheet(store:store,existing:group)}
             }
         }
-        .confirmationDialog("停止跟踪此群任务？",isPresented:showStop,titleVisibility:.visible,presenting:stopGroup) { id in
-            Button("停止 FlyBox 跟踪",role:.destructive){store.stop(id)}
-            Button("取消",role:.cancel){}
-        } message: { _ in Text("不会取消已发送给 Agent 的原生任务。")}
     }
 }
 
@@ -672,20 +764,27 @@ struct AgentPairingView: View {
 
     private func connectedRow(_ grant: BridgeGrant) -> some View {
         let online = store.ready.contains(grant.agentId)
+        let supportsStop=store.stopReady.contains(grant.agentId)
+        let builtIn=[Agent.dshID,CodexPlatform.id,GeminiConnections.cliID].contains(grant.agentId)
         return HStack(spacing:10) {
             VStack(alignment:.leading,spacing:3) {
                 Text(store.platformLabel(grant)).font(.body.weight(.medium))
                 Text(store.runtimeLabel(grant) + " · " + (grant.supportsProjects ? "支持项目绑定" : "仅接无项目小组") + ((store.availableModels[grant.agentId] ?? []).isEmpty ? "" : " · 支持模型选择"))
                     .font(.caption).foregroundStyle(.secondary)
+                if online {
+                    Label(supportsStop ? "支持原生停止" : builtIn ? "重启连接后启用停止" : "未声明原生停止能力",
+                          systemImage:supportsStop ? "checkmark.circle" : "info.circle")
+                        .font(.caption2).foregroundStyle(supportsStop ? Color.secondary : Color.orange)
+                }
             }
             Spacer()
             Text(online ? "在线" : "离线").font(.caption).foregroundStyle(.secondary)
-            if !online {
+            if !online || (builtIn && !supportsStop) {
                 if grant.agentId == GeminiConnections.cliID, let command = GeminiConnections.command("serve") {
                     Button(copied == grant.agentId ? "已复制" : "复制启动命令") { copy(command,as:grant.agentId) }
                 } else if grant.agentId == CodexPlatform.id, let command = CodexPlatform.setup {
                     Button(copied == grant.agentId ? "已复制" : "复制启动命令") { copy(command,as:grant.agentId) }
-                } else if grant.agentId == Agent.dshID {
+                } else if grant.agentId == Agent.dshID && !online {
                     Button("打开应用") { openDSH() }
                 }
             }
@@ -755,33 +854,349 @@ struct AgentPairingView: View {
     }
 }
 
-struct GroupConversation: View {
+// Navigation is view-only: existing task IDs, native sessions and workflow state stay intact.
+struct GroupTaskNavigation: Equatable {
+    enum Page: Equatable { case conversation, list, detail(UUID) }
+    enum Filter: String, CaseIterable {
+        case all = "全部", active = "进行中", attention = "待处理", done = "已完成", stopped = "已停止"
+        func includes(_ task: FlyTask) -> Bool {
+            switch self {
+            case .all: return true
+            case .active: return task.state.active
+            case .attention: return !task.state.active && task.state != .done && task.state != .stopped
+            case .done: return task.state == .done
+            case .stopped: return task.state == .stopped
+            }
+        }
+    }
+    var page: Page = .conversation
+    var filter: Filter = .all
+
+    var showingTasks: Bool { page != .conversation }
+    func tasks(in group: FlyGroup) -> [FlyTask] {
+        group.tasks.filter(filter.includes).sorted { $0.updated > $1.updated }
+    }
+    func selected(in group: FlyGroup) -> FlyTask? {
+        if case .detail(let id) = page { return group.tasks.first { $0.id == id } }
+        return nil
+    }
+}
+
+struct GroupTaskWorkspace: View {
     @ObservedObject var store: GroupHubStore
-    @State private var recoveryError = ""
-    @State private var discardTarget: FlyTask?
+    @EnvironmentObject private var presentation: GroupPresentation
     let group: FlyGroup
     let connected: Bool
     let connect: () -> Void
-    let stop: () -> Void
     let copy: (String) -> Void
+    let onClose: () -> Void
+    let onEdit: () -> Void
+
+    private var nav: GroupTaskNavigation {
+        get { presentation.taskNavigation[group.id] ?? GroupTaskNavigation() }
+        nonmutating set { presentation.taskNavigation[group.id] = newValue }
+    }
+    private var selection: Binding<GroupTaskNavigation> {
+        Binding(get:{nav},set:{nav=$0})
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let taskWidth = min(320,max(216,geo.size.width * 0.36))
+            HStack(spacing:0) {
+                VStack(spacing:0) {
+                    HStack(spacing:8) {
+                        HStack(spacing:6) {
+                            Image(systemName:"person.2.fill").font(.system(size:11,weight:.medium)).foregroundStyle(FlyBoxPanePalette.accent)
+                            Text(group.name).font(.system(size:13,weight:.semibold)).lineLimit(1)
+                        }.padding(.horizontal,10).padding(.vertical,6)
+                            .background(FlyBoxPanePalette.surface,in:RoundedRectangle(cornerRadius:6))
+                        if nav.selected(in:group) != nil {
+                            Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                            Text("任务详情").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength:4)
+                        if nav.selected(in:group) != nil {
+                            Button("全部对话") {var next=nav;next.page = .conversation;nav=next}
+                                .font(.caption).buttonStyle(.link)
+                        }
+                    }.padding(.horizontal,12).frame(height:42)
+                    Divider()
+                    GroupConversation(store:store,group:group,connected:connected,connect:connect,copy:copy,
+                                      taskID:nav.selected(in:group)?.id)
+                        .id(nav.selected(in:group)?.id ?? group.id)
+                    Divider()
+                    // Sending always creates a new group task, never amends the selected history.
+                    if nav.selected(in:group) != nil {
+                        HStack {
+                            Text("正在查看单个任务").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("返回对话发布新任务") {var next=nav;next.page = .conversation;nav=next}
+                                .font(.caption).buttonStyle(.link)
+                        }.padding(12)
+                    } else {
+                        GroupComposer(store:store,group:group)
+                    }
+                }.frame(maxWidth:.infinity,maxHeight:.infinity).background(FlyBoxPanePalette.chat)
+                Divider()
+                GroupTaskSidebar(store:store,group:group,nav:selection,onClose:onClose,onEdit:onEdit)
+                    .frame(width:taskWidth)
+            }
+        }
+    }
+}
+
+struct GroupTaskSidebar: View {
+    @ObservedObject var store: GroupHubStore
+    let group: FlyGroup
+    @Binding var nav: GroupTaskNavigation
+    let onClose: () -> Void
+    let onEdit: () -> Void
+    private enum Action {
+        case stop(FlyTask), continueTask(FlyTask), retry(FlyTask), discard(FlyTask)
+        var title:String {
+            switch self {
+            case .stop: return "停止此任务？"
+            case .continueTask: return "继续原生任务"
+            case .retry: return "重新发起任务？"
+            case .discard: return "放弃续办？"
+            }
+        }
+    }
+    @State private var action: Action?
+    @State private var error = ""
+    private var filter: Binding<GroupTaskNavigation.Filter> {
+        Binding(get:{nav.filter},set:{ value in nav.filter=value })
+    }
+    private func show(_ task:FlyTask) {nav.page = .detail(task.id);error=""}
+    private func copy(_ text:String) {NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string)}
+    private func openNative(_ task:FlyTask) {
+        if let sid=task.leadSession {copy(sid)}
+        if let owner=task.historicalOwnerID,let app=store.installed.first(where:{$0.id==owner}),
+           let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:app.id) {
+            NSWorkspace.shared.open(url)
+        } else {error="已复制会话 ID，请在对应平台查看。"}
+    }
+    private func proceed(_ task:FlyTask) {
+        if store.canResume(task) {
+            do {try store.resume(task,in:group);show(task)}
+            catch {self.error=error.localizedDescription}
+        } else {action = .continueTask(task)}
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack(spacing:8) {
+                Label("任务",systemImage:"checklist").font(.system(size:13,weight:.semibold))
+                Text("\(group.tasks.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer(minLength:0)
+                Menu {
+                    ForEach(GroupTaskNavigation.Filter.allCases,id:\.self) { value in
+                        Button {filter.wrappedValue=value} label:{
+                            if nav.filter==value {Label(value.rawValue + "（\(group.tasks.filter(value.includes).count)）",systemImage:"checkmark")}
+                            else {Text(value.rawValue + "（\(group.tasks.filter(value.includes).count)）")}
+                        }
+                    }
+                } label: {
+                    Image(systemName:"line.3.horizontal.decrease").frame(width:18,height:22)
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("筛选任务状态").help("筛选任务：\(nav.filter.rawValue)")
+                Button(action:onEdit){Image(systemName:"gearshape").frame(width:20,height:22)}
+                    .buttonStyle(.plain).disabled(store.isGroupActive(group))
+                    .accessibilityLabel("编辑小组").help("编辑小组名称、成员、对接人和项目")
+                Button(action:onClose){Image(systemName:"sidebar.left").frame(width:20,height:22)}
+                    .buttonStyle(.plain).accessibilityLabel("收起右侧小组").help("收起小组面板")
+            }.foregroundStyle(.secondary).padding(.horizontal,12).frame(height:42)
+            Divider()
+            let members=store.authorizedMembers(of:group)
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:6) {
+                    Image(systemName:"person.2.circle.fill").font(.system(size:24)).foregroundStyle(FlyBoxPanePalette.accent.opacity(0.85))
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(group.name).font(.system(size:13,weight:.semibold)).lineLimit(1)
+                        Text(members.first(where:{$0.id==group.defaultContactID}).map{"对接人："+$0.name} ?? "未设置默认对接人")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength:4)
+                    Menu {
+                        ForEach(members) { member in
+                            Text(member.name + " · " + store.connectionLabel(member))
+                        }
+                        if members.isEmpty {Text("暂无已授权成员")}
+                    } label:{Text("\(members.count) 位成员").font(.caption2)}
+                        .menuStyle(.borderlessButton).fixedSize().foregroundStyle(.secondary).help("查看成员与连接状态")
+                }
+                HStack {
+                    Text(nav.filter.rawValue + " · \(nav.tasks(in:group).count)").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Spacer(minLength:0)
+                    if group.tasks.contains(where:{$0.state.active}) {
+                        Text("\(group.tasks.filter{$0.state.active}.count) 进行中").font(.caption2).foregroundStyle(FlyBoxPanePalette.accent)
+                    }
+                }
+            }.padding(.horizontal,12).padding(.vertical,12)
+            Divider()
+            if !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(.orange).padding(9)
+            }
+            let tasks=nav.tasks(in:group)
+            if tasks.isEmpty {
+                VStack(spacing:8) {
+                    Image(systemName:"list.bullet.rectangle").font(.title2)
+                    Text(group.tasks.isEmpty ? "还没有任务" : "暂无此状态的任务").font(.caption.weight(.medium))
+                    Text(group.tasks.isEmpty ? "在小组对话中发布任务后自动显示。" : "可切换筛选查看其他任务。").font(.caption2)
+                }.foregroundStyle(.secondary).multilineTextAlignment(.center).padding(12)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing:0) {
+                        ForEach(tasks) { task in
+                            let selected=nav.selected(in:group)?.id==task.id
+                            VStack(alignment:.leading,spacing:0) {
+                                Button {show(task)} label: {GroupTaskRow(task:task)}
+                                    .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                                HStack(spacing:10) {
+                                    if !task.state.active && task.state != .done {
+                                        Button {proceed(task)} label:{Label("继续",systemImage:"play")}
+                                            .disabled(store.isGroupActive(group)).help("从安全检查点或已核验原生会话继续")
+                                    }
+                                    if store.stopping.contains(task.id) {
+                                        Label("停止中…",systemImage:"hourglass").foregroundStyle(.secondary)
+                                    }
+                                    if store.canEnd(task,in:group) {
+                                        Button {action = .stop(task)} label:{Label("停止",systemImage:"stop")}
+                                            .foregroundStyle(.red)
+                                    }
+                                    Spacer(minLength:0)
+                                    Menu {
+                                        if let message=task.userMessage {Button("复制任务原文"){copy(message)}}
+                                        if let sid=task.leadSession {
+                                            Button("复制原生会话 ID"){copy(sid)}
+                                            Button("打开原生 Agent 并复制 ID"){openNative(task)}
+                                        }
+                                        if !task.state.active && task.userMessage != nil {
+                                            Button("重新发起…"){action = .retry(task)}.disabled(store.isGroupActive(group))
+                                        }
+                                        if store.recoveryLabel(task) != nil {
+                                            Button("放弃续办…"){action = .discard(task)}.disabled(store.isGroupActive(group))
+                                        }
+                                    } label:{Image(systemName:"ellipsis.circle").frame(width:19,height:18)}
+                                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                                        .accessibilityLabel("更多任务操作")
+                                }.font(.caption).buttonStyle(.link).padding(.leading,27).padding(.trailing,8).padding(.bottom,8)
+                                if task.state == .stopped || store.stopping.contains(task.id) {
+                                    Text(task.note).font(.caption2).foregroundStyle(.secondary).padding(.leading,27).padding(.trailing,8).padding(.bottom,7)
+                                }
+                                if selected,let label=store.recoveryLabel(task) {
+                                    Text(label).font(.caption2).foregroundStyle(.secondary).padding(.leading,27).padding(.bottom,7)
+                                }
+                            }.background(selected ? FlyBoxPanePalette.outgoing : Color.clear,in:RoundedRectangle(cornerRadius:6))
+                            Divider().padding(.horizontal,5)
+                        }
+                    }.padding(.horizontal,7).padding(.vertical,4)
+                }
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            .background(FlyBoxPanePalette.sidebar)
+            .alert(action?.title ?? "",isPresented:Binding(get:{action != nil},set:{if !$0 {action=nil}}),presenting:action) { choice in
+                switch choice {
+                case .stop(let task):
+                    Button("停止任务",role:.destructive){store.stop(task,in:group);show(task)}
+                case .continueTask(let task):
+                    if store.canContinueNative(task,in:group) {
+                        Button("在原生会话继续"){
+                            do {try store.continueNative(task,in:group);show(task)}
+                            catch {self.error=error.localizedDescription}
+                        }
+                    }
+                    if task.leadSession != nil {Button("打开 Agent 并复制会话 ID"){openNative(task)}}
+                case .retry(let task):
+                    Button("确认重新发起"){
+                        do {let id=try store.retry(task,in:group);nav.filter = .all;nav.page = .detail(id);error=""}
+                        catch {self.error=error.localizedDescription}
+                    }
+                case .discard(let task):
+                    Button("放弃续办",role:.destructive){store.abandonRecovery(task,in:group);show(task)}
+                }
+                Button("取消",role:.cancel){}
+            } message:{choice in
+                switch choice {
+                case .stop: Text("停止后续调度，并向正在执行本任务的已支持的 Agent 发送原生停止指令。保留历史，等待并显示停止回执；无回执不视为原生已停止。")
+                case .continueTask(let task):
+                    Text(store.canContinueNative(task,in:group)
+                         ? "已核验原生会话，沿用该会话当前模型。只发起继续未完成事项的指令，不重发原始任务；如仍在运行或等待审批，将停下。"
+                         : "缺少安全检查点或可核验的已授权原生会话。请先在原生 Agent 中核对或处理审批。如确认需要从头执行，可在更多菜单选择重新发起。")
+                case .retry: Text("将按当前小组配置创建一个新任务并发送原文。请确认原生会话中没有仍在执行或已完成的重复任务；原任务及历史保留。")
+                case .discard: Text("只清理 FlyBox 临时检查点，不取消原生任务，也不删除历史。")
+                }
+            }
+
+    }
+}
+
+struct GroupTaskRow: View {
+    let task: FlyTask
+    private var owner: String {
+        let name=task.leadName ?? "历史负责人"
+        return (task.ownerID == Agent.dshID || (task.ownerID == nil && ["lead","DSH","DSH 桌面","DSH（本机 Web Host）"].contains(name))) ? Agent.dshName : name
+    }
+    private var statusColor: Color {
+        if task.state == .done { return Color(red:0.15,green:0.43,blue:0.28) }
+        if task.state == .stopped {return .secondary}
+        if task.state.active { return FlyBoxPanePalette.accent }
+        return Color(red:0.63,green:0.30,blue:0.04)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:5) {
+            HStack(alignment:.top,spacing:6) {
+                Image(systemName:task.state == .done ? "checkmark.circle.fill" : task.state.active ? "circle.dotted" : "circle")
+                    .foregroundStyle(statusColor).font(.system(size:13))
+                Text(task.userMessage ?? task.title).font(.system(size:12,weight:.medium))
+                    .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading)
+                Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            }
+            HStack(spacing:5) {
+                Text(task.state.rawValue.replacingOccurrences(of:"主脑",with:"负责人"))
+                    .font(.caption2.weight(.medium)).foregroundStyle(statusColor)
+                Text("·").foregroundStyle(.tertiary)
+                Text("\(task.progress)%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer(minLength:3)
+                Text(task.updated,format:.dateTime.month().day().hour().minute()).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }.padding(.leading,19)
+            Text(owner).font(.caption2).foregroundStyle(.secondary).lineLimit(1).padding(.leading,19)
+            if task.state.active {
+                ProgressView(value:Double(min(100,max(0,task.progress))),total:100)
+                    .controlSize(.small).tint(statusColor).padding(.leading,19)
+            }
+        }.padding(.horizontal,8).padding(.vertical,10)
+            .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+    }
+}
+
+struct GroupConversation: View {
+    @ObservedObject var store: GroupHubStore
+    let group: FlyGroup
+    let connected: Bool
+    let connect: () -> Void
+    let copy: (String) -> Void
+    var taskID: UUID? = nil
+    private var tasks: [FlyTask] { taskID.map { id in group.tasks.filter{$0.id == id} } ?? group.tasks }
     private let tail = "conversation-tail"
     @State private var atTail = true
-    private var latest: UUID? { group.tasks.first?.visibleTimeline.last?.id }
+    private var latest: UUID? { tasks.first?.visibleTimeline.last?.id }
 
     var body: some View {
-        if group.tasks.isEmpty {
-            VStack(spacing: 9) {
-                Image(systemName: "bubble.left.and.bubble.right").font(.title2)
-                Text(connected ? "发个任务，开始协作" : "暂无可接单的成员").font(.headline)
-                Text("这里显示你发的任务和进度。Agent 的执行对话和交付留在原生会话。").font(.caption)
-                if !connected { Button("打开平台接入…", action: connect) }
+        if tasks.isEmpty {
+            VStack(spacing:8) {
+                Text(group.name).font(.headline).foregroundStyle(.primary)
+                Text(connected ? "开始小组对话，使用 @ 指定成员。" : "暂无可接单的成员").font(.subheadline)
+                if !connected {Button("打开平台接入…",action:connect).font(.caption)}
+                Spacer(minLength:0)
             }.multilineTextAlignment(.center).foregroundStyle(.secondary)
-                .padding(.horizontal, 18).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal,20).padding(.top,68)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 13) {
-                        ForEach(Array(group.tasks.reversed())) { task in
+                        ForEach(Array(tasks.reversed())) { task in
                             taskMessages(task)
                         }
                         Color.clear.frame(height: 1).id(tail)
@@ -789,10 +1204,6 @@ struct GroupConversation: View {
                             .onDisappear { atTail = false }
                     }.padding(16)
                 }
-                .confirmationDialog("放弃此任务续办？",isPresented:Binding(get:{discardTarget != nil},set:{if !$0 {discardTarget=nil}}),titleVisibility:.visible,presenting:discardTarget) { task in
-                    Button("放弃续办",role:.destructive){store.abandonRecovery(task,in:group)}
-                    Button("取消",role:.cancel){}
-                } message:{_ in Text("只清理 FlyBox 临时检查点，不会取消已经发送的原生任务，也不会删除历史。")}
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: latest) { _, _ in
                     if atTail {
@@ -863,20 +1274,10 @@ struct GroupConversation: View {
                                         }
                                     }.menuStyle(.borderlessButton).fixedSize().font(.caption)
                                 }
-                                if task.state.active { Button("停止跟踪…", action: stop).font(.caption).buttonStyle(.link) }
                             }
                             if !task.state.active, let label=store.recoveryLabel(task) {
                                 Text(label).font(.caption).foregroundStyle(.secondary)
-                                HStack {
-                                    if store.canResume(task) {
-                                        Button("继续任务") {
-                                            do {try store.resume(task,in:group);recoveryError=""}
-                                            catch {recoveryError=error.localizedDescription}
-                                        }.buttonStyle(.link)
-                                    }
-                                    Button("放弃续办…"){discardTarget=task}.buttonStyle(.link)
-                                }.font(.caption)
-                                if !recoveryError.isEmpty {Text(recoveryError).font(.caption).foregroundStyle(.orange)}
+
                             }
                             let artifacts = (task.artifacts ?? []) + task.members.flatMap{$0.artifacts ?? []}
                             if !artifacts.isEmpty {
@@ -957,21 +1358,28 @@ struct GroupComposer: View {
                     .padding(4).background(.white,in:RoundedRectangle(cornerRadius:8))
                     .accessibilityLabel("@ 成员建议")
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("输入任务，或 @成员 单发…", text: $draft.input, axis: .vertical)
-                    .focused($focused)
-                    .textFieldStyle(.plain).lineLimit(1...4).padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(FlyBoxPanePalette.border).allowsHitTesting(false) }
+            VStack(alignment:.leading,spacing:7) {
+                TextField("发送小组任务，@成员 单发…",text:$draft.input,axis:.vertical)
+                    .focused($focused).textFieldStyle(.plain).lineLimit(2...4)
                     .accessibilityLabel("任务内容")
-                Button(action: send) { Image(systemName: "arrow.up").frame(width: 18, height: 20) }
-                    .buttonStyle(.borderedProminent).disabled(active || !hasInput)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .help("发送任务（⌘↩）").accessibilityLabel("发送任务")
+                HStack(alignment:.center,spacing:8) {
+                    Text(error.isEmpty ? hint : error).font(.caption2)
+                        .foregroundStyle(error.isEmpty ? Color.secondary : Color.orange).lineLimit(2)
+                    Spacer(minLength:0)
+                    Button(action:send) {
+                        Image(systemName:"arrow.up.circle.fill").font(.system(size:26))
+                            .foregroundStyle(active || !hasInput ? Color.secondary.opacity(0.35) : FlyBoxPanePalette.accent)
+                    }.buttonStyle(.plain).disabled(active || !hasInput)
+                        .keyboardShortcut(.return,modifiers:.command)
+                        .help("发送任务（⌘↩）").accessibilityLabel("发送任务")
+                }
+            }.padding(11).background(.white,in:RoundedRectangle(cornerRadius:12))
+                .overlay{RoundedRectangle(cornerRadius:12).strokeBorder(FlyBoxPanePalette.border).allowsHitTesting(false)}
+            if let path=group.projectPath {
+                Label(URL(fileURLWithPath:path).lastPathComponent,systemImage:"folder")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(path)
             }
-            Text(error.isEmpty ? hint : error).font(.caption)
-                .foregroundStyle(error.isEmpty ? Color.secondary : Color.orange).lineLimit(2)
-        }.padding(.horizontal, 14).padding(.vertical, 10)
+        }.padding(.horizontal,14).padding(.vertical,10)
             .onAppear { draft = presentation.drafts[group.id] ?? GroupDraft() }
             .onChange(of: draft.input) { _, input in
                 error = ""

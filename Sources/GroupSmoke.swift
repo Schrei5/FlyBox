@@ -62,6 +62,16 @@ import SwiftUI
             try await GroupEngine().run(group:group,task:seed,prompt:"test",transports:[pm.id:unknown,member.id:untouched]){_ in}
             preconditionFailure("Out of roster assignment should be rejected")
         } catch {precondition(untouched.turns.isEmpty && untouched.sessionKeys.isEmpty)}
+        var old=FlyTask(id:UUID(),title:"历史任务",requested:[],leadName:"lead")
+        old.state = .blocked;old.leadSession="native-original";old.userMessage="原任务不应自动重发"
+        let legacyScope=FlyGroup(id:UUID(),name:"历史任务测试",members:[pm],projectPath:nil,defaultContactID:pm.id)
+        let continuation=WorkflowSnapshot(group:legacyScope,seed:old,prompt:GroupHubStore.continuationPrompt,
+            grants:[:],continuationKey:"fresh-continue")
+        let followup=GroupFixture(["{\"progress\":80,\"status\":\"blocked\",\"note\":\"等待确认\"}"])
+        let continued=try await GroupHubStore.continueExisting(continuation,provider:followup)
+        precondition(continued.status=="blocked" && continued.progress==80)
+        precondition(followup.sessionKeys.isEmpty && followup.turns.count==1)
+        precondition(followup.turns[0]==GroupHubStore.continuationPrompt && !followup.turns[0].contains(old.userMessage!))
         let one=GroupFixture(["{\"assignments\":[]}","{\"status\":\"done\",\"summary\":\"原生自做结果\",\"artifacts\":[]}","{\"progress\":100,\"status\":\"done\",\"note\":\"通过\"}"])
         let solo=FlyGroup(id:UUID(),name:"solo",members:[pm],projectPath:nil)
         var states:[FlyTask.State]=[]
@@ -305,13 +315,51 @@ import SwiftUI
         precondition(directStore.current?.tasks.first?.ownerID == otherID)
         precondition(directStore.current?.tasks.first?.direct == true)
         precondition(directStore.current?.tasks.first?.userMessage == "@另一个本机 Agent：单发")
-        directStore.stop(directGroup.id)
+        let runningTask=directStore.current!.tasks.first!
+        let unrelated=FlyTask(id:UUID(),title:"其他任务",requested:[])
+        precondition(directStore.canStop(runningTask,in:directGroup))
+        precondition(!directStore.canStop(unrelated,in:directGroup))
+        directStore.stop(unrelated,in:directGroup)
+        precondition(directStore.canStop(runningTask,in:directGroup))
+        directStore.stop(runningTask,in:directGroup)
         // Render a separate read-only snapshot so pending smoke work is not shown.
         var previewGroup = restored
         previewGroup.tasks[0].userMessage = "请核对小游戏的发布流程，列出上线前要确认的事项。"
+        let completed=previewGroup.tasks[0]
+        var pending=FlyTask(id:UUID(),title:"任务 2",requested:[],leadName:"测试成员")
+        pending.userMessage="检查新版本兼容性"
+        pending.state = .blocked; pending.progress=25; pending.record(.blocked,"需要确认依赖")
+        var active=FlyTask(id:UUID(),title:"任务 3",requested:[],leadName:"测试成员")
+        active.userMessage="编写独立验收报告"; active.state = .working; active.progress=50
+        active.record(.executing,"正在整理",progress:50)
+        // Active state belongs to the pure snapshot, not the persisted fixture
+        // (store initialization correctly interrupts saved in-flight work).
+        var listFixture=previewGroup
+        listFixture.tasks=[active,pending,completed]
+        var nav=GroupTaskNavigation()
+        precondition(nav.tasks(in:listFixture).count == 3 && !nav.showingTasks)
+        nav.page = .list; nav.filter = .active
+        precondition(nav.tasks(in:listFixture).map(\.id) == [active.id])
+        nav.filter = .attention
+        precondition(nav.tasks(in:listFixture).map(\.id) == [pending.id])
+        nav.filter = .done
+        precondition(nav.tasks(in:listFixture).map(\.id) == [completed.id])
+        nav.page = .detail(pending.id)
+        precondition(nav.selected(in:listFixture)?.userMessage == pending.userMessage)
+        precondition(nav.selected(in:previewGroup)==nil)
+        nav.page = .list; nav.filter = .all
+        precondition(nav.tasks(in:listFixture).first?.id == active.id)
+        previewGroup.tasks=[pending,completed]
         defaults.set(try JSONEncoder().encode([previewGroup]),forKey:"flybox-group-meta-v1")
         let previewStore = GroupHubStore(settings:defaults,bridge:bridge)
         previewStore.updateRoster(Agent.initial)
+        // A fixture with an explicit safe checkpoint exposes the Continue
+        // action without dispatching a real provider turn.
+        let checkpoint=WorkflowJournal(bridge,taskID:pending.id)
+        try checkpoint.create(WorkflowSnapshot(group:previewGroup,seed:pending,prompt:pending.userMessage!,grants:[:]))
+        precondition(previewStore.canResume(pending))
+        precondition(!previewStore.canResume(completed))
+        precondition(!previewStore.canStop(pending,in:previewGroup))
         precondition(GeminiConnections.handoff(input:"  测试草稿  ",title:"交接") == "交接\n\n测试草稿")
         precondition(GeminiConnections.handoff(input:"   ",title:"不可交接空草稿") == nil)
         let gemini = BridgeRequest(id:UUID(),name:"Gemini CLI",adapter:"Gemini CLI ACP (official local runtime)",supportsProjects:false,version:1)
@@ -339,7 +387,8 @@ import SwiftUI
             preconditionFailure("CLI must be rejected for a project-bound group")
         } catch {}
         let win=NSWindow(contentRect:NSRect(x:0,y:0,width:820,height:565),styleMask:[.titled],backing:.buffered,defer:false)
-        let view=NSHostingView(rootView:GroupDetailView(store:previewStore,onClose:{},onConnect:{}).environmentObject(GroupPresentation()))
+        let presentation=GroupPresentation()
+        let view=NSHostingView(rootView:GroupDetailView(store:previewStore,onClose:{},onConnect:{}).environmentObject(presentation))
         win.appearance = NSAppearance(named: .darkAqua)
         win.contentView=view
         view.layoutSubtreeIfNeeded()
@@ -351,7 +400,37 @@ import SwiftUI
             view.cacheDisplay(in:view.bounds,to:bitmap)
             try? bitmap.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:path))
         }
-        print("PASS: chat detail, edit preserves history, Gemini handoff text, independent CLI pairing, and rejection of project-bound CLI.")
+        let before=try JSONEncoder().encode(previewStore.groups)
+        presentation.taskNavigation[previewGroup.id]=GroupTaskNavigation(page:.list)
+        view.layoutSubtreeIfNeeded()
+        if let folder=ProcessInfo.processInfo.environment["FLYBOX_TASK_PREVIEW_DIR"],
+           let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+            view.cacheDisplay(in:view.bounds,to:bitmap)
+            try? bitmap.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:folder).appendingPathComponent("task-list.png"))
+        }
+        presentation.taskNavigation[previewGroup.id]=GroupTaskNavigation(page:.detail(pending.id))
+        view.layoutSubtreeIfNeeded()
+        if let folder=ProcessInfo.processInfo.environment["FLYBOX_TASK_PREVIEW_DIR"],
+           let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+            view.cacheDisplay(in:view.bounds,to:bitmap)
+            try? bitmap.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:folder).appendingPathComponent("task-detail.png"))
+        }
+        let after=try JSONEncoder().encode(previewStore.groups)
+        let beforeObject=try JSONSerialization.jsonObject(with:before) as? NSArray
+        let afterObject=try JSONSerialization.jsonObject(with:after) as? NSArray
+        precondition(beforeObject == afterObject)
+        precondition(previewStore.canEnd(pending,in:previewGroup))
+        precondition(!previewStore.canEnd(completed,in:previewGroup))
+        previewStore.stop(pending,in:previewGroup)
+        let stopped=previewStore.current!.tasks.first(where:{$0.id==pending.id})!
+        precondition(stopped.state == .stopped && stopped.userMessage==pending.userMessage)
+        precondition(!previewStore.canEnd(stopped,in:previewGroup))
+        precondition(previewStore.canResume(stopped))
+        precondition(previewStore.current?.tasks.first(where:{$0.id==completed.id})?.state == .done)
+        let reloaded=GroupHubStore(settings:defaults,bridge:bridge)
+        precondition(reloaded.current?.tasks.first(where:{$0.id==pending.id})?.state == .stopped)
+        precondition(GroupTaskNavigation.Filter.stopped.includes(stopped))
+        print("PASS: rendered task controls, persisted historical stop, independent task safeguards, checkpoint continuation, history and pairing.")
     }
 
     static func realDSH() async throws {

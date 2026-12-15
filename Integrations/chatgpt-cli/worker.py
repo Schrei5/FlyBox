@@ -38,6 +38,10 @@ MAX_OUTPUT = 60_000
 APPROVAL_REQUESTS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval")
 
 
+class CodexStop(Exception):
+    def __init__(self, state):
+        self.state=state
+
 class CodexError(Exception):
     def __init__(self, kind):
         super().__init__(kind)
@@ -321,6 +325,7 @@ class Provider:
         if message.get("method") == "turn/completed":
             params = message.get("params") or {}
             turn = params.get("turn")
+            if params.get("threadId") and params["threadId"] != getattr(self,"_turn_thread",None): return
             if isinstance(turn, dict):
                 self._turn = turn
                 self._turn_done.set()
@@ -337,13 +342,15 @@ class Provider:
         self._declined += 1
         return None
 
-    def _start_turn(self, sid, text, deadline):
+    def _start_turn(self, sid, text, deadline, stop_requested=lambda:False):
         self._turn_done.clear()
+        self._turn_thread=sid
         self._turn = None
         self._declined = 0
         client = self.client
         client.on_notification = self._note
         client.on_server_request = self._approval
+        if stop_requested(): raise CodexStop("not_sent")
         started = client.call("turn/start", {
             "threadId": sid,
             "input": [{"type": "text", "text": text}],
@@ -352,20 +359,39 @@ class Provider:
         turn_id = turn.get("id")
         if not isinstance(turn_id, str) or not turn_id:
             raise CodexError("no_turn_id")
-        if not self._turn_done.wait(max(0.0, deadline - time.monotonic())):
-            try:
-                client.call("turn/interrupt", {"threadId": sid}, time.monotonic() + 5)
-            except CodexError:
-                pass
-            raise CodexError("turn_timeout")
+        stop_sent=False
+        stop_deadline=None
+        while not self._turn_done.wait(min(.2,max(0.0,deadline-time.monotonic()))):
+            now=time.monotonic()
+            if stop_requested() and stop_deadline is None:
+                # Use the actual app-server turn identity, not a queued chat message.
+                stop_deadline=now+5
+                try:
+                    client.call("turn/interrupt", {"threadId":sid,"turnId":turn_id}, min(deadline,now+3))
+                    stop_sent=True
+                except CodexError:
+                    pass
+            if stop_deadline is not None and now>=stop_deadline:
+                raise CodexStop("requested" if stop_sent else "unconfirmed")
+            if now>=deadline:
+                if stop_deadline is not None: raise CodexStop("requested" if stop_sent else "unconfirmed")
+                try: client.call("turn/interrupt",{"threadId":sid,"turnId":turn_id},now+5)
+                except CodexError: pass
+                raise CodexError("turn_timeout")
         done = self._turn or {}
+        if stop_deadline is not None or stop_requested():
+            if done.get("id") != turn_id: raise CodexStop("unconfirmed")
+            if done.get("status")=="interrupted": raise CodexStop("confirmed")
+            if done.get("status")=="completed": raise CodexStop("already_finished")
+            raise CodexStop("requested" if stop_sent else "unconfirmed")
+        if done.get("id") != turn_id: raise CodexError("unmatched_turn")
         if self._declined:
             return self._declined, done
         if done.get("status") != "completed":
             raise CodexError("turn_" + str(done.get("status") or "failed"))
         return 0, done
 
-    def handle(self, job):
+    def handle(self, job, stop_requested=lambda:False):
         operation = job.get("operation")
         key = job.get("key")
         if not isinstance(key, str) or not SAFE_KEY.fullmatch(key) or not self.permitted():
@@ -427,7 +453,7 @@ class Provider:
                     self.db.execute("UPDATE starts SET sid=? WHERE key=?", (sid, digest))
                 self.loaded.add(sid)
                 return {"status":"ok","sessionId":sid,**model_arg}
-            declined, turn = self._start_turn(sid, text, deadline)
+            declined, turn = self._start_turn(sid, text, deadline, stop_requested)
             text_out = _agent_text(turn)
             if declined:
                 result = {"status": "needs_user"}
@@ -435,6 +461,8 @@ class Provider:
                     result["output"] = text_out
                 return result
             return {"status": "ok", "output": text_out}
+        except CodexStop as exc:
+            return {"status":"stopped","sessionId":sid,"stopState":exc.state}
         except CodexError as exc:
             self.drop()
             if operation == "turn" or exc.kind in ("timeout", "turn_failed", "turn_interrupted"):
@@ -505,11 +533,12 @@ def serve(root=bridge.ROOT, state=STATE, factory=None):
         private_dir(lane)
         provider.refresh_models(time.monotonic()+10)
         inbox, outbox = private_dir(lane / "in"), private_dir(lane / "out")
+        control=private_dir(lane/"cancel")
 
         def pulse():
             while granted():
                 try:
-                    bridge._write(heartbeat, {"id":wid,"version":1,"runtime":"cli","modelChoices":provider.model_choices})
+                    bridge._write(heartbeat, {"id":wid,"version":1,"runtime":"cli","stopCommands":True,"modelChoices":provider.model_choices})
                 except OSError:
                     cancelled.set()
                     break
@@ -540,7 +569,7 @@ def serve(root=bridge.ROOT, state=STATE, factory=None):
                     incoming.unlink()
                 except FileNotFoundError:
                     continue
-                result = provider.handle(job)
+                result = provider.handle(job,lambda:granted() and bridge.matches_stop(local_json(control/incoming.name),job))
                 if granted() and time.time() < expires:
                     bridge._write(outbox / incoming.name, {**result, "id": msgid, "version": 1, "key":job.get("key")})
             cancelled.wait(.25)

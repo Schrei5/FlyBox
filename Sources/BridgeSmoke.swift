@@ -14,7 +14,7 @@ import Foundation
         let process=Process()
         process.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
         let bootstrap="""
-        import sys
+        import sys,time
         from pathlib import Path
         sys.path.insert(0,sys.argv[1])
         from flybox_bridge import run
@@ -23,7 +23,15 @@ import Foundation
         def turn(job):
           assert job["sessionId"]=="fixture-session" and job["text"]=="sandbox-only"
           return dict(status="ok",output="fixture-result")
-        raise SystemExit(run("Stub Native Agent","Test-only fixture",ensure,turn,worker_id=sys.argv[2],supports_projects=True,root=Path(sys.argv[3]),runtime="service",model_choices=[dict(id="fixture-model",label="Fixture Model")]))
+        def turn_with_stop(job,stop):
+          if job["text"]=="hold-for-stop":
+            until=time.monotonic()+10
+            while time.monotonic()<until:
+              if stop(): return dict(status="stopped",sessionId=job["sessionId"],stopState="confirmed")
+              time.sleep(.05)
+            return dict(status="needs_user")
+          return turn(job)
+        raise SystemExit(run("Stub Native Agent","Test-only fixture",ensure,turn,turn_with_stop=turn_with_stop,worker_id=sys.argv[2],supports_projects=True,root=Path(sys.argv[3]),runtime="service",model_choices=[dict(id="fixture-model",label="Fixture Model")]))
         """
         guard let dir=Bundle.main.resourceURL?.appendingPathComponent("Integrations") else {throw GroupFailure.invalid("SDK not bundled")}
         process.arguments=["-c",bootstrap,dir.path,id.uuidString.lowercased(),root.path]
@@ -56,6 +64,16 @@ import Foundation
             preconditionFailure("Same key must not re-execute")
         } catch is GroupFailure {}
         precondition(bridge.files(bridge.lane(id).appendingPathComponent("in")).isEmpty && bridge.files(bridge.lane(id).appendingPathComponent("out")).isEmpty)
+        precondition(bridge.supportsStop(grant))
+        let active=Task { @MainActor in try await connector.turn(session.id,"hold-for-stop",key:"stop-once") }
+        try await Task.sleep(nanoseconds:850_000_000)
+        active.cancel()
+        do {_=try await active.value;preconditionFailure("Expected native stop receipt")}
+        catch let error as GroupFailure {
+            guard case .nativeStop(let note)=error else {throw error}
+            precondition(note.contains("已确认停止执行"))
+        }
+        precondition(bridge.files(bridge.lane(id).appendingPathComponent("cancel")).isEmpty)
         bridge.revoke(id)
         do {
             _ = try await connector.turn(session.id,"never-dispatched",key:"revoked")

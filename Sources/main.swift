@@ -41,6 +41,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private var panel: NSPanel?
     private var focusCheck: Task<Void, Never>?
+    private var focusWatchdog: Timer?
     private var recentExternalPID: pid_t?
     private var showsGroupDetail = false
     private var showsSettings = false
@@ -122,7 +123,18 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             notifications.append(token)
         }
         refreshIndicators()
-        if !Self.uiSmoke { panel?.orderFrontRegardless() }
+        if !Self.uiSmoke {
+            panel?.orderFrontRegardless()
+            // Recover a covered workspace even when AppKit misses an activation
+            // notification (for example clicking the already-frontmost app).
+            focusWatchdog=Timer.scheduledTimer(withTimeInterval:0.8,repeats:true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.displayingRightPane, !NSApp.isActive,
+                          self.focusCheck == nil else {return}
+                    self.scheduleFocusCheck()
+                }
+            }
+        }
         if Self.uiSmoke { verifyPanelAndDrop() }
         if let i = CommandLine.arguments.firstIndex(of:"--restore-task-bodies"),
            CommandLine.arguments.indices.contains(i+1) {
@@ -137,6 +149,15 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if CommandLine.arguments.contains("--open-groups") { openGroups() }
         if CommandLine.arguments.contains("--open-settings") {
             openSettings(CommandLine.arguments.contains("--pairing") ? .pairing : .agents)
+        }
+        if let i=CommandLine.arguments.firstIndex(of:"--report-task-actions"),CommandLine.arguments.indices.contains(i+1) {
+            groupStore.refreshConnections()
+            let counts=groupStore.groups.flatMap { group in group.tasks.map { task in
+                (task.state != .done && !task.state.active, groupStore.canEnd(task,in:group),
+                 groupStore.canResume(task),groupStore.canContinueNative(task,in:group))
+            }}
+            let text="Tasks: \(counts.count); continue entries: \(counts.filter{$0.0}.count); stoppable: \(counts.filter{$0.1}.count); checkpoints: \(counts.filter{$0.2}.count); verified native continuations: \(counts.filter{$0.3}.count)\n"
+            try? text.write(to:URL(fileURLWithPath:CommandLine.arguments[i+1]),atomically:true,encoding:.utf8)
         }
         if let i=CommandLine.arguments.firstIndex(of:"--report-window-permission"),CommandLine.arguments.indices.contains(i+1) {
             let text="macOS Accessibility: "+(WindowControl.trusted ? "granted\n" : "not granted\n")
@@ -258,6 +279,10 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         nativePanel?.contentView?.layoutSubtreeIfNeeded()
         require(panel === nativePanel && groupSidebar?.window === nativePanel && groupDetail?.window === nativePanel, "group content shares the identical panel")
         require(panel?.level == .normal && panel?.isFloatingPanel == false, "expanded group doesn't stay above other apps")
+        require(panel?.canBecomeMain == true && panel?.canBecomeKey == true && panel?.styleMask.contains(.nonactivatingPanel) == false,
+                "workspace can activate and take key/main focus")
+        require((panel?.frame.width ?? 0) >= 1020 || (NSScreen.main?.visibleFrame.width ?? 0) < 1032,
+                "workspace provides room for all three columns")
         require(panel?.collectionBehavior.contains(.canJoinAllSpaces) == false, "expanded group doesn't span Spaces")
         require((groupDetail?.frame.minX ?? 0) > sidebarWidth && (groupDetail?.frame.width ?? 0) > 370, "group detail fills the right column")
         require(groupStore.current?.id == groupOne.id, "first group selected")
@@ -355,10 +380,6 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         exit(0)
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        setPanelVisible(true)
-        return true
-    }
 
     private func item(_ title: String, _ action: Selector, id: String? = nil, icon: NSImage? = nil) -> NSMenuItem {
         let row = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -397,8 +418,9 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func panelSize(on screen: NSRect) -> NSSize {
         guard !wholePanelCompact else { return NSSize(width: railWidth, height: railHeight) }
         let minHeight = CGFloat(142 + (agentsCollapsed ? 0 : 43 * max(agents.count, 1))) + groupListHeight
-        return NSSize(width: displayingRightPane ? min(812, screen.width - 12) : sidebarWidth,
-                      height: min(max(minHeight, displayingRightPane ? 520 : 0), screen.height - 12))
+        let wide: CGFloat = displayingGroupDetail ? 1120 : 812
+        return NSSize(width: displayingRightPane ? min(wide, screen.width - 12) : sidebarWidth,
+                      height: min(max(minHeight, displayingGroupDetail ? 580 : (displayingRightPane ? 520 : 0)), screen.height - 12))
     }
 
     private func resizePanel() {
@@ -418,7 +440,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let width = size.width
         let height = size.height
         let w = panel ?? FlyBoxPanel(contentRect: NSRect(origin: .zero, size: size),
-                        styleMask: [.borderless, .nonactivatingPanel],
+                        styleMask: [.borderless],
                         backing: .buffered, defer: false)
         w.title = FlyBoxBrand.name
         w.delegate = self
@@ -426,6 +448,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // behaves like an ordinary window and follows standard macOS stacking.
         let utilityRail = !displayingRightPane
         w.isFloatingPanel = utilityRail
+        w.becomesKeyOnlyIfNeeded = false
         w.level = utilityRail ? .floating : .normal
         w.collectionBehavior = utilityRail ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.moveToActiveSpace]
         w.hidesOnDeactivate = false
@@ -436,15 +459,16 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.hasShadow = true
 
         let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
+        effect.material = wholePanelCompact ? .hudWindow : .sidebar
+        effect.blendingMode = wholePanelCompact ? .behindWindow : .withinWindow
         effect.state = .active
-        effect.appearance = NSAppearance(named: .darkAqua)
+        effect.appearance = NSAppearance(named: wholePanelCompact ? .darkAqua : .aqua)
         effect.wantsLayer = true
         effect.layer?.cornerRadius = wholePanelCompact ? 13 : 17
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        effect.layer?.borderColor = (wholePanelCompact ? NSColor.white.withAlphaComponent(0.10) : NSColor(srgbRed:0.85,green:0.85,blue:0.87,alpha:1)).cgColor
+        if !wholePanelCompact { effect.layer?.backgroundColor = NSColor(srgbRed:0.95,green:0.95,blue:0.96,alpha:1).cgColor }
         w.contentView = effect
         w.setFrame(PanelPlacement.rect(size: size, anchor: preferred, within: PanelPlacement.screenFrame(anchor: preferred)), display: false)
         groupSidebar = nil
@@ -496,7 +520,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         brand.imageScaling = .scaleNone
         brand.attributedTitle = NSAttributedString(string: FlyBoxBrand.name, attributes: [
             .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
-            .foregroundColor: NSColor.white
+            .foregroundColor: NSColor.labelColor
         ])
         brand.toolTip = "收起为最小悬浮栏"
         brand.setAccessibilityLabel("收起 FlyBox")
@@ -506,7 +530,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let separator = NSView()
         let hide = NSButton(image: (NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: "收起为悬浮栏") ?? NSImage(systemSymbolName: "minus", accessibilityDescription: "收起为悬浮栏")!), target: self, action: #selector(togglePanel))
         hide.isBordered = false
-        hide.contentTintColor = NSColor.white.withAlphaComponent(0.57)
+        hide.contentTintColor = .secondaryLabelColor
         hide.toolTip = "收起为悬浮栏"
         hide.widthAnchor.constraint(equalToConstant: 17).isActive = true
         let header = NSStackView(views: [brand, separator, hide])
@@ -538,7 +562,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let status = NSTextField(labelWithString: "")
         status.font = .systemFont(ofSize: 10)
-        status.textColor = NSColor.white.withAlphaComponent(0.64)
+        status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         status.alignment = .right
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -557,7 +581,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggle.isBordered = false
         toggle.attributedTitle = NSAttributedString(string: "Agent", attributes: [
             .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.78)
+            .foregroundColor: NSColor.secondaryLabelColor
         ])
         toggle.setAccessibilityLabel(agentsCollapsed ? "展开 Agent 列表" : "收起 Agent 列表")
 
@@ -590,12 +614,13 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let line = NSView()
         line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        line.layer?.backgroundColor = NSColor(srgbRed:0.86,green:0.86,blue:0.87,alpha:1).cgColor
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         let sidebar = NSHostingView(rootView: GroupSidebar(store: groupStore, showingDetail: displayingGroupDetail,
             onSelect: { [weak self] id in self?.selectGroup(id) },
             onNew: { [weak self] in self?.openGroupSheet(.newGroup) }))
         sidebar.sizingOptions = []
+        sidebar.appearance = NSAppearance(named:.aqua)
         sidebar.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
         sidebar.setContentHuggingPriority(.defaultLow, for: .vertical)
         groupSidebar = sidebar
@@ -685,7 +710,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let button = AgentAvatar(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")!,
                                  target: self, action: #selector(openSettingsFromButton))
         button.isBordered = false
-        button.contentTintColor = NSColor.white.withAlphaComponent(0.74)
+        button.contentTintColor = withText ? .secondaryLabelColor : NSColor.white.withAlphaComponent(0.74)
         button.symbolConfiguration = .init(pointSize: withText ? 12 : 15, weight: .medium)
         button.toolTip = "设置：Agent 和授权"
         button.setAccessibilityLabel("设置")
@@ -796,6 +821,27 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         statusLabel?.stringValue = ""
     }
+    func applicationDidResignActive(_ notification: Notification) { scheduleFocusCheck() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication,hasVisibleWindows flag: Bool) -> Bool {
+        // Clicking the running app is an explicit request to bring it forward.
+        if wholePanelCompact { setPanelVisible(true) }
+        else if displayingRightPane { bringWorkspaceForward() }
+        else { panel?.orderFrontRegardless() }
+        return false
+    }
+
+    private func bringWorkspaceForward() {
+        guard !Self.uiSmoke, let panel else {return}
+        cancelFocusCheck()
+        // A nonactivating normal-level NSPanel can remain behind the other app.
+        // A real activating workspace owns key/main focus until the user switches.
+        NSApp.activate(ignoringOtherApps:true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeMain()
+        panel.orderFrontRegardless()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === panel { cancelFocusCheck() }
     }
@@ -819,7 +865,8 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, let panel = self.panel else { return }
             let internalWindow = NSApp.keyWindow.map { $0 !== panel && $0.isVisible } ?? false
             let isPresenting = panel.attachedSheet != nil || NSApp.modalWindow != nil || internalWindow || self.groupPresentation.sheet != nil
-            let switched = self.recentExternalPID.map { self.workspace.frontmostApplication?.processIdentifier == $0 } ?? false
+            let frontPID=self.workspace.frontmostApplication?.processIdentifier
+            let switched = !NSApp.isActive && frontPID != nil && frontPID != ProcessInfo.processInfo.processIdentifier
             self.recentExternalPID = nil
             self.focusCheck = nil
             self.compactOnFocusLoss(visible: panel.isVisible, ownInteraction: isPresenting,
@@ -842,7 +889,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.set(!expanded, forKey: "whole-panel-compact")
         if needsRebuild { rebuildPanel() }
         if !Self.uiSmoke {
-            if displayingRightPane { panel?.makeKeyAndOrderFront(nil) }
+            if displayingRightPane { bringWorkspaceForward() }
             else { panel?.orderFrontRegardless() }
         }
         rebuildMenu()
@@ -861,7 +908,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showsGroupDetail = true
         store.set(false, forKey: "whole-panel-compact")
         if resize { rebuildPanel(); rebuildMenu() }
-        if !Self.uiSmoke { panel?.makeKeyAndOrderFront(nil) }
+        if !Self.uiSmoke { bringWorkspaceForward() }
     }
 
     @objc private func openSettingsFromButton() {
@@ -878,7 +925,7 @@ final class Switcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showsSettings = true
         store.set(false, forKey: "whole-panel-compact")
         if resize { rebuildPanel(); rebuildMenu() }
-        if !Self.uiSmoke { panel?.makeKeyAndOrderFront(nil) }
+        if !Self.uiSmoke { bringWorkspaceForward() }
     }
 
     private func closeSettings() {
@@ -1068,7 +1115,8 @@ final class AgentAvatar: NSButton {
 }
 
 final class FlyBoxPanel: NSPanel {
-    override var canBecomeKey: Bool { !styleMask.contains(.titled) }
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { !isFloatingPanel }
 }
 
 enum DragStage { case begin, move, end, cancel }
@@ -1101,10 +1149,10 @@ final class AgentButton: NSButton {
         glyph.imageScaling = .scaleProportionallyUpOrDown
         nameLabel.stringValue = agent.name
         nameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        nameLabel.textColor = .white
+        nameLabel.textColor = .labelColor
         nameLabel.lineBreakMode = .byTruncatingTail
         grip.font = .systemFont(ofSize: 14)
-        grip.textColor = NSColor.white.withAlphaComponent(0.28)
+        grip.textColor = .tertiaryLabelColor
         grip.toolTip = "长按拖动排序"
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 2.5
@@ -1191,14 +1239,14 @@ final class AgentButton: NSButton {
             iconPath = path
         }
         let status = path == nil ? "未安装" : front ? "当前前台" : running ? "运行中" : "未启动"
-        dot.layer?.backgroundColor = (front ? tint : running ? NSColor.white.withAlphaComponent(0.40) : NSColor.clear).cgColor
-        nameLabel.textColor = path == nil ? NSColor.white.withAlphaComponent(0.55) : .white
+        dot.layer?.backgroundColor = (front ? tint : running ? NSColor.systemGray : NSColor.clear).cgColor
+        nameLabel.textColor = path == nil ? .secondaryLabelColor : .labelColor
         toolTip = "\(agent.name) · \(status) · 长按可拖动"
         setAccessibilityHelp(status + "；可用菜单栏调整顺序")
         redraw()
     }
     private func redraw() {
-        let base = held || destination ? tint.withAlphaComponent(0.23) : active ? tint.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(hover ? 0.075 : 0)
+        let base = held || destination ? tint.withAlphaComponent(0.23) : active ? tint.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(hover ? 0.045 : 0)
         layer?.backgroundColor = base.cgColor
         layer?.borderColor = (held || destination ? tint.withAlphaComponent(0.85) : active ? tint.withAlphaComponent(0.32) : NSColor.clear).cgColor
         grip.textColor = tint.withAlphaComponent(held || destination || hover ? 0.90 : 0.30)

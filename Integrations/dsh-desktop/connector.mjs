@@ -12,6 +12,12 @@ const sha = input => createHash('sha256').update(input).digest('hex')
 const seconds = () => Date.now() / 1000
 const own = stat => (uid === undefined || stat.uid === uid) && (stat.mode & 0o077) === 0
 const fail = status => ({ status })
+const stopped = (job,stopState) => ({status:"stopped",sessionId:job.sessionId,stopState})
+export function matchesStop(command, job, now=seconds()) {
+  return job.operation==="turn" && command?.version===1 && command.id?.toLowerCase()===job.id?.toLowerCase() &&
+    command.key===job.key && command.sessionId===job.sessionId && Number.isFinite(command.expiresAt) &&
+    command.expiresAt>now && command.expiresAt<=now+15
+}
 function read(path, limit = 100_000) {
   try {
     const meta = lstatSync(path)
@@ -83,7 +89,7 @@ export function nativeHandler(ctx, { sessionReceipt, writeSessionReceipt, claimT
       if (!project.sessionIds.includes(sessionId)) await project.attachSession(sessionId)
       if (!projects.get(project.id)?.sessionIds.includes(sessionId)) throw Error('recovery membership not visible')
     },
-    async handle(job, signal) {
+    async handle(job, signal, stopRequested = () => false) {
       signal.throwIfAborted()
       if (job.operation === 'ensure_session') {
         const selection = job.model == null ? null : getSelection(job.model)
@@ -123,11 +129,14 @@ export function nativeHandler(ctx, { sessionReceipt, writeSessionReceipt, claimT
       const receipt = sessionReceipt(job.sessionId)
       if (!receipt) return fail('failed')
       if (receipt.projectId && !projects.get(receipt.projectId)?.sessionIds.includes(job.sessionId)) return fail('failed')
+      if (stopRequested()) return stopped(job,"not_sent")
       const state = await sessions.state({ sessionId: job.sessionId }, signal)
       if (!Number.isInteger(state?.cursor) || state.running) return fail('needs_user')
+      if (stopRequested()) return stopped(job,"not_sent")
       // Write a durable marker before admission. An uncertain receipt is never retried.
       if (!claimTurn(job.key, job.sessionId)) return fail('needs_user')
       signal.throwIfAborted()
+      if (stopRequested()) return stopped(job,"not_sent")
       const accepted = await sessions.prompt({
         requestId: job.key, sessionId: job.sessionId, mode: 'queue', content: [{ type: 'text', text: job.text }]
       }, signal)
@@ -135,7 +144,24 @@ export function nativeHandler(ctx, { sessionReceipt, writeSessionReceipt, claimT
       let cursor = state.cursor
       let last = ''
       while (!signal.aborted) {
-        const reply = await sessions.wait({ sessionId: job.sessionId, timeoutMs: 12_000, afterSeq: cursor, maxMessages: 24 }, signal)
+        // Short waits make the separate control lane responsive even while a native turn runs.
+        const reply = await sessions.wait({ sessionId: job.sessionId, timeoutMs: 650, afterSeq: cursor, maxMessages: 24 }, signal)
+        if (stopRequested()) {
+          // Never cancel arbitrary stored/idle sessions. This is the exact
+          // originally admitted job, and queued or competing inputs fail closed.
+          if (reply?.reason === 'idle') return stopped(job,"already_finished")
+          if (reply?.reason === 'input-required') return stopped(job,"unconfirmed")
+          if (typeof sessions.cancel !== 'function') return stopped(job,"unconfirmed")
+          try {
+            const current=await sessions.state({sessionId:job.sessionId},signal)
+            if (!current?.running) return stopped(job,"already_finished")
+            if (!Array.isArray(current.queue) || current.queue.length) return stopped(job,"unconfirmed")
+            const receipt=await sessions.cancel({sessionId:job.sessionId})
+            if (receipt?.accepted !== true) return stopped(job,"unconfirmed")
+            const verify=await sessions.wait({sessionId:job.sessionId, timeoutMs:2500,afterSeq:cursor,maxMessages:1},signal)
+            return stopped(job,verify?.reason==="idle" && verify?.state?.running===false ? "confirmed" : "requested")
+          } catch {return stopped(job,"unconfirmed")}
+        }
         if (reply?.reason === 'input-required') return fail('needs_user')
         for (const record of [...(reply?.output?.records ?? [])].sort((a,b)=>(a.seq??a.event?.seq??0)-(b.seq??b.event?.seq??0))) {
           const e = record.event ?? record
@@ -202,13 +228,13 @@ export function apply(ctx, _config, testOptions = undefined) {
       nextModelRefresh = Date.now()+90_000
       void readModels(ctx.sessionController).then(next=>{ models=next }).catch(()=>{ models=new Map() })
     }
-    write(pulse,{id,version:1,backend:"dsh-desktop",runtime:"desktop",modelChoices:[...models.values()].map(({id,label})=>({id,label}))}); ownsPulse=true
+    write(pulse,{id,version:1,backend:"dsh-desktop",runtime:"desktop",stopCommands:typeof ctx.sessionController.cancel==="function",modelChoices:[...models.values()].map(({id,label})=>({id,label}))}); ownsPulse=true
     if (running) return
     running=true
     try {
       directory(receipts); directory(turns)
-      const inbox=join(lane,'in'), outbox=join(lane,'out')
-      directory(inbox);directory(outbox)
+      const inbox=join(lane,'in'), outbox=join(lane,'out'), cancel=join(lane,'cancel')
+      directory(inbox);directory(outbox);directory(cancel)
       if (cfg.recover && !handledRecovery) {
         handledRecovery=true
         try { await handler.recover(cfg.recover.sessionId,cfg.recover.projectPath); report('ready-recovered') }
@@ -227,7 +253,9 @@ export function apply(ctx, _config, testOptions = undefined) {
         const clock=setTimeout(()=>active?.abort(),Math.max(1,(job.expiresAt-seconds())*1000-800))
         let result
         remove(path)
-        try { result=await handler.handle(job,active.signal) }
+        // Only the matching current inbox job can consume this control.
+        const stopRequested=()=>grant() && matchesStop(read(join(cancel,file),4000),job)
+        try { result=await handler.handle(job,active.signal,stopRequested) }
         catch { result=fail(job.operation==='turn' ? 'needs_user' : 'failed') }
         finally { clearTimeout(clock);active=undefined }
         if (!disposed && grant() && job.expiresAt>seconds()) write(output,{id:job.id,version:1,key:job.key,...result})

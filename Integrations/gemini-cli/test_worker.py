@@ -31,6 +31,22 @@ class WorkerTests(unittest.TestCase):
         finally:
             del os.environ["GEMINI_API_KEY"]
 
+    def test_native_stop_exact_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Provider(Path(root),factory,lambda:True)
+            try:
+                sid=p.handle(job("ensure_session","create-stop"))["sessionId"]
+                value=p.handle(job("turn","stop-before",sessionId=sid,text="hold-for-stop"),lambda:True)
+                self.assertEqual(value["stopState"],"not_sent")
+                deadline=time.monotonic()+.8
+                value=p.handle(job("turn","stop-during",sessionId=sid,text="hold-for-stop"),lambda:time.monotonic()>=deadline)
+                self.assertEqual(value,{"status":"stopped","sessionId":sid,"stopState":"confirmed"})
+                methods=(p.work/"stub-methods").read_text().splitlines()
+                self.assertEqual(methods.count("session/prompt"),1)
+                self.assertEqual(methods.count("session/cancel"),1)
+            finally:
+                p.close()
+
     def test_mock_protocol_and_no_retry(self):
         with tempfile.TemporaryDirectory() as root:
             state=Path(root)

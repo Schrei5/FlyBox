@@ -12,7 +12,7 @@ import threading
 import time
 
 METHODS = Path(os.environ.get("MOCK_METHODS", "/tmp/flybox-mock-codex-methods"))
-STATE = {"threads": set(), "turn": 0}
+STATE = {"threads": set(), "turn": 0, "held": {}}
 LOCK = threading.Lock()
 
 
@@ -68,7 +68,10 @@ def run_turn(thread_id, prompt, request_id):
             "id": turn_id, "status": "completed", "items": [
                 {"type": "agentMessage", "id": "msg-1", "text": text}], "error": None}})
 
-    threading.Thread(target=worker, daemon=True).start()
+    if isinstance(prompt,list) and prompt and prompt[0].get("text")=="hold-for-stop":
+        STATE["held"][(thread_id,turn_id)]=True
+    else:
+        threading.Thread(target=worker, daemon=True).start()
     respond(request_id, {"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
 
 
@@ -119,7 +122,13 @@ def main():
         elif method == "turn/start":
             run_turn(params.get("threadId"), params.get("input"), request_id)
         elif method == "turn/interrupt":
-            respond(request_id, {})
+            pair=(params.get("threadId"),params.get("turnId"))
+            if pair in STATE["held"]:
+                del STATE["held"][pair]
+                respond(request_id,{})
+                notify("turn/completed",{"threadId":pair[0],"turn":{"id":pair[1],"status":"interrupted","items":[]}})
+            else:
+                send({"jsonrpc":"2.0","id":request_id,"error":{"code":-32000,"message":"invalid turn target"}})
         else:
             send({"jsonrpc": "2.0", "id": request_id,
                   "error": {"code": -32601, "message": "unknown method " + str(method)}})

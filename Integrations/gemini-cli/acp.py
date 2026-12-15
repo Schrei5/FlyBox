@@ -9,6 +9,10 @@ import time
 MAX_LINE = 2_000_000
 MAX_OUTPUT = 44_000
 
+class ACPStop(Exception):
+    def __init__(self,state):
+        self.state=state
+
 class ACPError(Exception):
     def __init__(self, kind):
         super().__init__(kind)
@@ -75,16 +79,29 @@ class ACP:
         except (OSError, ValueError):
             raise ACPError("channel_closed") from None
 
-    def call(self, method, params, deadline, *, permitted=lambda: True, update=None):
+    def call(self, method, params, deadline, *, permitted=lambda: True, update=None, stop_requested=lambda:False):
         if not permitted() or time.monotonic() >= deadline:
             raise ACPError("interrupted")
+        if method=="session/prompt" and stop_requested(): raise ACPStop("not_sent")
         self.serial += 1
         request_id = self.serial
         self._send({"id": request_id, "method": method, "params": params})
         denied = False
+        stop_sent=False
+        stop_deadline=None
         while True:
-            remaining = deadline-time.monotonic()
+            now=time.monotonic()
+            if method=="session/prompt" and stop_requested() and stop_deadline is None:
+                stop_deadline=now+5
+                try:
+                    self._send({"method":"session/cancel","params":{"sessionId":params["sessionId"]}})
+                    stop_sent=True
+                except ACPError: pass
+            if stop_deadline is not None and now>=stop_deadline:
+                raise ACPStop("requested" if stop_sent else "unconfirmed")
+            remaining = deadline-now
             if remaining <= 0 or not permitted():
+                if stop_deadline is not None: raise ACPStop("requested" if stop_sent else "unconfirmed")
                 if method == "session/prompt":
                     try:
                         self._send({"method": "session/cancel", "params": {"sessionId": params["sessionId"]}})
@@ -109,6 +126,11 @@ class ACP:
             elif incoming == "session/update" and update is not None:
                 update(value.get("params") or {})
             elif not incoming and value.get("id") == request_id:
+                if stop_deadline is not None or (method=="session/prompt" and stop_requested()):
+                    reason=(value.get("result") or {}).get("stopReason")
+                    if reason=="cancelled": raise ACPStop("confirmed")
+                    if reason=="end_turn": raise ACPStop("already_finished")
+                    raise ACPStop("requested" if stop_sent else "unconfirmed")
                 if denied:
                     raise ACPError("approval_required")
                 if "error" in value:
@@ -129,7 +151,7 @@ class ACP:
             raise ACPError("not_gemini")
         return result
 
-    def prompt(self, sid, text, deadline, permitted):
+    def prompt(self, sid, text, deadline, permitted, stop_requested=lambda:False):
         chunks = []
         remaining = MAX_OUTPUT
 
@@ -146,7 +168,7 @@ class ACP:
                 remaining -= len(raw)
 
         result = self.call("session/prompt", {"sessionId": sid,
-            "prompt": [{"type":"text","text":text}]}, deadline, permitted=permitted, update=collect)
+            "prompt": [{"type":"text","text":text}]}, deadline, permitted=permitted, update=collect,stop_requested=stop_requested)
         if result.get("stopReason") != "end_turn":
             raise ACPError("unconfirmed_turn")
         actual = "".join(chunks).strip()

@@ -16,7 +16,7 @@
 - grants/<uuid>.json：飞盒确认时写入，含 id、agentId、name、supportsProjects、version，可含 runtime、adapter。完全以其中实际授予的能力为准。
 - agents/<uuid>/heartbeat.json：Agent 每 3 秒写 {"id":"UUID","version":1}。可携带实际 runtime 与 modelChoices。停止服务时删除；晚于 20 秒的连接视为离线。
 - agents/<uuid>/in/<job>.json：飞盒写。字段 id、version、operation、key、expiresAt（Unix 秒）；可选 projectPath、preset、sessionId、text。处理前确认授权存在、文件尚未过期；过期请求不能再执行。仅处理下列操作。相同 key 的原生副作用必须只执行一次；恢复时使用原生可验证的会话及投递回执，不能盲发。
-- agents/<uuid>/out/<job>.json：Agent 写，包含相同的 id、version、status；新版请回显原 key，turn 可回显 sessionId。status 只能是 ok、needs_user、unsupported 或 failed。断开、撤销、超时不等于原生取消；不要自行关闭 Agent。
+- agents/<uuid>/out/<job>.json：Agent 写，包含相同的 id、version、status；新版请回显原 key，turn 可回显 sessionId。status 为 ok、needs_user、unsupported、failed；声明原生停止能力的连接端还可返回 stopped（见下方）。断开、撤销、超时不等于原生取消；不要自行关闭 Agent。
 
 ### ensure_session
 
@@ -37,3 +37,9 @@
 - SDK 在启动时对单个 worker UUID 加进程锁，并在回调前持久记录 key 哈希。重复或未确认的 key 返回 needs_user，不重复调用原生接口；旧版专用连接器继续使用其自身去重机制。
 - turn 的传输 ok 只表示原生回复已返回，不代表业务任务已完成。按本轮提示返回结构化计划、完成/阻塞回执或验收结果。成员回执含 status、summary、handoff、artifacts；仅给必要交接摘要，不含凭据、聊天历史、无关数据。artifacts 只能是已绑定项目中实际存在的相对路径，不附文件内容。未有项目时必须为空。
 - 依赖按拓扑顺序执行；上游阻塞或验收不通过时停止。FlyBox 可重放已确认的本机结构化回执，但只能对确认未发送的下一节点继续，不能重发回执不明的原生操作。遇审批或不确定状态，请用户在原生会话检查，而不是绕过确认。
+
+### 可选：原生停止指令（兼容 v1 旧连接）
+- 仅支持原生停止且能核验回执的连接端在心跳声明 stopCommands: true。
+- FlyBox 停止当前任务时，停止后续派单，并在同一授权 lane 的 cancel/<job UUID>.json 写短期控制请求，包含 id、version、key、sessionId、expiresAt。只匹配正在处理的 turn；不可用于任意历史会话，不允许过期或重放。
+- 如果未提交原生 turn，返回 status: stopped、stopState: not_sent；如果原生确认已停止，返回 confirmed；已经结束返回 already_finished；原生受理但未确认执行结束返回 requested；拒绝或不确定返回 unconfirmed。仍在同一 out/<job UUID>.json 回显 id、key 和 sessionId。不要把普通聊天消息排队当作停止指令，不要关闭整个 Agent 或取消无关会话。
+- 参考 SDK 可使用 turn_with_stop(job, stop_requested) 回调，检查 stop_requested()，只有真实原生停止回执才能返回 confirmed。旧连接器不声明能力时，FlyBox 只停止调度并提示无法确认原生停止。

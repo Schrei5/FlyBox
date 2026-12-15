@@ -9,8 +9,10 @@ This is an early 0.x local preview. It is not an official client for any third-p
 - Floating native desktop switcher with reorderable shortcuts and a compact rail.
 - Groups with a default contact, optional verified project binding, responsibilities and native model selection.
 - Direct single-member assignment with a leading `@member`, otherwise coordinator-led task planning.
+- Three-column workspace with conversation and a persistent task list; filter by status, view history, safely resume, stop, or explicitly start a new attempt.
 - Dependency-ordered execution, structured result receipts, project-relative artifact references and acceptance checks.
 - Local checkpoints: continue only from confirmed steps, never replay an ambiguous native operation.
+- Native stop controls for supported DSH, Codex and Gemini CLI connectors: match the active turn, report the native receipt, never claim cancellation without confirmation. Restart older connectors to load this capability.
 - Explicit opt-in pairing, independent of desktop shortcuts.
 
 ## Build

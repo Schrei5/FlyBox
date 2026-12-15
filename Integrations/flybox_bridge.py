@@ -44,7 +44,16 @@ def _read(p):
         return None
 
 
-def run(name, adapter, ensure_session, turn, *, worker_id=None, supports_projects=False, root=ROOT, runtime="service", model_choices=None):
+def matches_stop(command, job, now=None):
+    """Exact, short-lived control for the currently owned native turn only."""
+    now = time.time() if now is None else now
+    return (isinstance(command,dict) and job.get("operation")=="turn"
+            and command.get("version")==1 and str(command.get("id","")).lower()==str(job.get("id","")).lower()
+            and command.get("key")==job.get("key") and command.get("sessionId")==job.get("sessionId")
+            and isinstance(command.get("expiresAt"),(int,float)) and now < command["expiresAt"] <= now+15)
+
+
+def run(name, adapter, ensure_session, turn, *, worker_id=None, supports_projects=False, root=ROOT, runtime="service", model_choices=None, turn_with_stop=None):
     """Runs in a trusted local provider worker. Save worker_id beforehand for grant reuse."""
     if runtime not in ("desktop", "cli", "service"):
         raise ValueError("Unknown runtime")
@@ -73,6 +82,7 @@ def run(name, adapter, ensure_session, turn, *, worker_id=None, supports_project
         return 5
     lane = _dir(agents / ident)
     incoming, outgoing = _dir(lane / "in"), _dir(lane / "out")
+    controls = _dir(lane / "cancel")
     heartbeat = lane / "heartbeat.json"
     # One process for the granted worker UUID; claim key durably before native effects.
     lock_dir = _dir(lane / "claims")
@@ -96,7 +106,7 @@ def run(name, adapter, ensure_session, turn, *, worker_id=None, supports_project
                                and 0 < len(x["id"].encode()) <= 220 and 0 < len(x["label"]) <= 100]
                 except Exception:
                     choices = []
-            _write(heartbeat, dict(id=ident, version=1, runtime=runtime,modelChoices=choices))
+            _write(heartbeat, dict(id=ident, version=1, runtime=runtime,modelChoices=choices,stopCommands=turn_with_stop is not None))
             stopped.wait(3)
 
     thread = threading.Thread(target=pulse, daemon=True)
@@ -150,13 +160,17 @@ def run(name, adapter, ensure_session, turn, *, worker_id=None, supports_project
                             else:
                                 value=ensure_session(job)
                         else:
-                            value=turn(job)
-                    if not isinstance(value,dict) or value.get("status") not in {"ok","failed","needs_user","unsupported"}:
+                            if turn_with_stop is not None:
+                                stop=lambda:grant_path.is_file() and matches_stop(_read(controls/path.name),job)
+                                value=turn_with_stop(job,stop)
+                            else:
+                                value=turn(job)
+                    if not isinstance(value,dict) or value.get("status") not in {"ok","failed","needs_user","unsupported","stopped"}:
                         value={"status":"failed"}
                 except Exception:
                     value={"status":"failed"}
                 if time.time() < expiry and grant_path.is_file():
-                    allowed={k:v for k,v in value.items() if k in ("status","sessionId","projectId","projectPath","output","model")}
+                    allowed={k:v for k,v in value.items() if k in ("status","sessionId","projectId","projectPath","output","model","stopState")}
                     _write(outgoing / path.name,{**allowed,"id":job["id"],"version":1,"key":key})
             time.sleep(0.25)
     finally:

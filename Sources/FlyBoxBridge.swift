@@ -27,6 +27,7 @@ private struct BridgePulse: Codable {
     var backend: String?
     var modelChoices: [PlatformModelChoice]?
     var runtime: String?
+    var stopCommands: Bool?
 }
 struct BridgeJob: Codable, Identifiable {
     let id: UUID
@@ -50,6 +51,14 @@ struct BridgeReply: Codable {
     var output: String? = nil
     var model: String? = nil
     var key: String? = nil
+    var stopState: String? = nil
+}
+struct BridgeStop: Codable {
+    let id: UUID
+    let version: Int
+    let key: String
+    let sessionId: String
+    let expiresAt: Double
 }
 @MainActor final class FlyBoxBridge {
     static let directoryPath = "Library/Application Support/FlyBox/Bridge/v1"
@@ -146,7 +155,7 @@ struct BridgeReply: Codable {
     }
     func revoke(_ id:UUID) {
         remove(path("grants",id))
-        for name in ["in","out"] {
+        for name in ["in","out","cancel"] {
             files(lane(id).appendingPathComponent(name)).forEach(remove)
         }
         remove(lane(id).appendingPathComponent("heartbeat.json"))
@@ -157,33 +166,86 @@ struct BridgeReply: Codable {
             for f in files(lane(g.id).appendingPathComponent("in")) {
                 if let q=read(BridgeJob.self,f),q.expiresAt<now {remove(f)}
             }
+            for f in files(lane(g.id).appendingPathComponent("cancel")) {
+                if let q=read(BridgeStop.self,f),q.expiresAt<now {remove(f)}
+            }
             for f in files(lane(g.id).appendingPathComponent("out")) {
                 if let then=try? f.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate,
                    Date().timeIntervalSince(then)>420 {remove(f)}
             }
         }
     }
+    func supportsStop(_ grant:BridgeGrant) -> Bool { pulse(for:grant)?.stopCommands == true }
+    private func requestStop(_ grant:BridgeGrant, job:BridgeJob, output:URL) async -> String {
+        let name=GroupHubStore.displayAgent(grant.name,id:grant.agentId)
+        guard job.operation=="turn",let sid=job.sessionId else {return "已停止调度；未继续提交原生任务。"}
+        guard self.grant(grant.id)?.agentId==grant.agentId,connected(grant),supportsStop(grant) else {
+            return "已停止 FlyBox 调度；"+name+" 连接端未在线或未支持停止指令，原生停止未确认。"
+        }
+        func result(_ reply:BridgeReply) -> String {
+            switch reply.stopState {
+            case "confirmed": return name+" 已确认停止执行；后续调度已停止。"
+            case "not_sent": return "任务尚未提交原生 Agent，已停止。"
+            case "already_finished": return name+" 本轮已结束；未继续后续调度。"
+            case "requested": return "停止指令已被 "+name+" 接收，尚未确认执行结束；后续调度已停止。"
+            default:
+                if reply.status=="ok" {return name+" 本轮已返回；已停止后续调度。"}
+                return "已请求 "+name+" 停止，但未确认原生执行结束；后续调度已停止。"
+            }
+        }
+        func matching() -> BridgeReply? {
+            guard let reply=read(BridgeReply.self,output),reply.id==job.id,reply.version==1,
+                  reply.key==job.key,reply.sessionId==nil || reply.sessionId==sid else {return nil}
+            return reply
+        }
+        if let existing=matching() {return result(existing)}
+        let dir=lane(grant.id).appendingPathComponent("cancel",isDirectory:true)
+        let request=dir.appendingPathComponent(Self.filename(job.id))
+        let expiry=min(job.expiresAt,Date().timeIntervalSince1970+12)
+        guard expiry>Date().timeIntervalSince1970 else {return "原生请求已到期；未确认是否停止。"}
+        do {
+            try privateDirectory(dir)
+            try write(BridgeStop(id:job.id,version:1,key:job.key,sessionId:sid,expiresAt:expiry),to:request)
+        } catch {return "停止指令写入失败；未确认原生停止。"}
+        defer {remove(request)}
+        while Date().timeIntervalSince1970<expiry {
+            if let reply=matching() {return result(reply)}
+            if self.grant(grant.id)?.agentId != grant.agentId {break}
+            try? await Task.sleep(nanoseconds:150_000_000)
+        }
+        return "停止指令已发送给 "+name+"，但未收到确认；已停止 FlyBox 后续调度。"
+    }
     func call(_ grant:BridgeGrant, job:BridgeJob) async throws -> BridgeReply {
         let folder=lane(grant.id)
         let input=folder.appendingPathComponent("in").appendingPathComponent(Self.filename(job.id))
         let output=folder.appendingPathComponent("out").appendingPathComponent(Self.filename(job.id))
+        try Task.checkCancellation()
         guard self.grant(grant.id)?.agentId==grant.agentId,connected(grant) else {throw GroupFailure.notSent("本机 Agent 未在线或授权已撤销；没有发送。")}
         try write(job,to:input)
         defer {remove(input);remove(output)}
-        while Date().timeIntervalSince1970<job.expiresAt {
-            try Task.checkCancellation()
-            guard self.grant(grant.id)?.agentId==grant.agentId else {throw GroupFailure.blocked("本机 Agent 授权已撤销；不会重发。")}
-            if let reply=read(BridgeReply.self,output),reply.id==job.id,reply.version==1,reply.key == nil || reply.key == job.key {
-                switch reply.status {
-                case "ok":return reply
-                case "needs_user":throw GroupFailure.uncertain("Agent 需要用户确认；请在原生会话处理，FlyBox 不会重发。")
-                case "unsupported":throw GroupFailure.blocked("该 Agent 不提供此原生操作，未伪造会话。")
-                default:throw GroupFailure.uncertain("Agent 未确认原生操作完成，请核对原生会话。")
+        do {
+            while Date().timeIntervalSince1970<job.expiresAt {
+                try Task.checkCancellation()
+                guard self.grant(grant.id)?.agentId==grant.agentId else {throw GroupFailure.blocked("本机 Agent 授权已撤销；不会重发。")}
+                if let reply=read(BridgeReply.self,output),reply.id==job.id,reply.version==1,reply.key == nil || reply.key == job.key {
+                    switch reply.status {
+                    case "ok":return reply
+                    case "needs_user":throw GroupFailure.uncertain("Agent 需要用户确认；请在原生会话处理，FlyBox 不会重发。")
+                    case "unsupported":throw GroupFailure.blocked("该 Agent 不提供此原生操作，未伪造会话。")
+                    default:throw GroupFailure.uncertain("Agent 未确认原生操作完成，请核对原生会话。")
+                    }
                 }
+                try await Task.sleep(nanoseconds:150_000_000)
             }
-            try await Task.sleep(nanoseconds:400_000_000)
+            throw GroupFailure.uncertain("等待本机 Agent 响应超时；没有重发。")
+        } catch is CancellationError {
+            // The cancelled orchestration cannot wait on Task.sleep itself.
+            // An independent short control call sends the precisely matched stop request,
+            // waits for a native receipt and leaves no long-lived command.
+            let control=Task { @MainActor in await self.requestStop(grant,job:job,output:output) }
+            let note=await control.value
+            throw GroupFailure.nativeStop(note)
         }
-        throw GroupFailure.uncertain("等待本机 Agent 响应超时；没有重发。")
     }
 }
 
